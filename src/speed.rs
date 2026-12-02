@@ -231,6 +231,35 @@ pub fn measure_with_client(
     result
 }
 
+async fn measurement_dns<F, Fut>(
+    mut resolve: F,
+    cancel: &AtomicBool,
+    retrying: impl FnOnce(),
+) -> io::Result<Vec<Ipv4Addr>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<Vec<Ipv4Addr>>>,
+{
+    match resolve().await {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::TimedOut
+            ) =>
+        {
+            retrying();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            check_cancel(cancel)?;
+            resolve().await.map_err(|last| {
+                io::Error::new(
+                    last.kind(),
+                    format!("Chưa đo được sau khi thử lại trên cùng card. {last}"),
+                )
+            })
+        }
+        other => other,
+    }
+}
 pub fn measure_adapter(
     selected: &Adapter,
     cancel: &AtomicBool,
@@ -252,7 +281,16 @@ pub fn measure_adapter(
             adapter.name, adapter.ip
         ));
         let runtime = tokio::runtime::Runtime::new()?;
-        let ips = runtime.block_on(crate::dns::resolve("speed.cloudflare.com", &adapter))?;
+        let ips = runtime.block_on(measurement_dns(
+            || crate::dns::resolve("speed.cloudflare.com", &adapter),
+            cancel,
+            || {
+                progress(format!(
+                    "{} · DNS chưa trả lời thành công, đang thử lại…",
+                    adapter.name
+                ))
+            },
+        ))?;
         check_cancel(cancel)?;
         let addresses: Vec<_> = ips
             .into_iter()
@@ -275,6 +313,39 @@ pub fn measure_adapter(
             let mut result = empty_result(selected);
             result.errors.push(error.to_string());
             result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn refused_measurement_retries_once_and_keeps_final_error() {
+        for recovers in [false, true] {
+            let mut calls = 0;
+            let result = measurement_dns(
+                || {
+                    calls += 1;
+                    std::future::ready(if recovers && calls == 2 {
+                        Ok(vec![Ipv4Addr::LOCALHOST])
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "REFUSED (RCODE 5)",
+                        ))
+                    })
+                },
+                &AtomicBool::new(false),
+                || {},
+            )
+            .await;
+            assert_eq!(calls, 2);
+            if recovers {
+                assert_eq!(result.unwrap(), vec![Ipv4Addr::LOCALHOST]);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("RCODE 5"));
+            }
         }
     }
 }

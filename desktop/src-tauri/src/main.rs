@@ -65,6 +65,8 @@ fn main() {
             monitor::network_monitor,
             monitor::open_trace_folder,
             monitor::usb_health,
+            monitor::website_check,
+            monitor::incident::incident_review,
             monitor::set_usb_reconnect,
             commands::valid_rule,
             commands::try_rule,

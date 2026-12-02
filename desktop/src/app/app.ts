@@ -5,6 +5,7 @@ import {CdkDrag,CdkDragDrop,CdkDragHandle,CdkDropList,moveItemInArray} from '@an
 import {CdkScrollable} from '@angular/cdk/scrolling';
 import {NetworkMonitor} from './network-monitor';
 import {Gateway} from './gateway';
+import {ruleEffects} from './rule-effects';
 import {Icon} from './icon';
 import {Select,SelectOption} from './select';
 import {remapBackup,restoreAdapterOptions,restoreWarnings} from './restore-mapping';
@@ -121,6 +122,30 @@ export class App implements OnInit,OnDestroy{
  checkName='';checkHost='';checkPort=443;checkError='';
  private draftRevision='';
  rulePattern='';ruleRoute:Route='lan';ruleEdit=-1;ruleError='';
+ ruleInfo:ReturnType<typeof ruleEffects>=[];
+ private analysisKey='';
+ private updateRuleInfo(){
+  const saved=this.state()?.config.rules??[];
+  const key=JSON.stringify([this.draft.rules,saved]);
+  if(this.analysisKey!==key){this.analysisKey=key;this.ruleInfo=ruleEffects(this.draft.rules,saved);}
+ }
+ private invalidateProbe(){
+  this.probeRequest++;this.probeResult=null;this.savedProbe=null;this.websiteSteps=[];this.websitePending=false;
+ }
+ setProbeHost(value:string){this.probeHost=value;this.invalidateProbe();}
+ savedProbe:{route:Route;ruleIndex:number|null}|null=null;
+ websiteSteps:{label:string;status:string;detail:string}[]=[];
+ websitePending=false;
+ async checkWebsite(){
+  if(this.websitePending)return;
+  this.invalidateProbe();const ticket=this.probeRequest;
+  this.websitePending=true;this.error.set('');
+  try{
+   const data=await this.api.invoke<typeof this.websiteSteps>('website_check',{host:this.probeHost});
+   if(ticket===this.probeRequest)this.websiteSteps=data;
+  }catch(e){if(ticket===this.probeRequest)this.error.set(this.message(e));}
+  finally{if(ticket===this.probeRequest)this.websitePending=false;}
+ }
  probeHost='';probeResult:{route:Route;ruleIndex:number|null}|null=null;speedAdapter='all';
  private timer:ReturnType<typeof setInterval>|undefined;private unsubscribe:()=>void=()=>{};
  private refreshing=false;private toastTimer:ReturnType<typeof setTimeout>|undefined;
@@ -158,7 +183,8 @@ export class App implements OnInit,OnDestroy{
    this.appUpdate.set(appUpdate);
    if(this.diagnostics())this.details.set(await this.api.invoke<DiagnosticDetails>('diagnostic_details'));
    if(!this.dirty()&&!this.busy()){this.draft=structuredClone(next.config);this.draftRevision=next.configRevision;}
-   this.state.set(next);if(!previous)this.unit.set(next.unit);
+   if(previous&&previous.configRevision!==next.configRevision)this.invalidateProbe();
+   this.state.set(next);this.updateRuleInfo();if(!previous)this.unit.set(next.unit);
    if(previous?.job.active&&!next.job.active){
     if(next.job.error)this.error.set(next.job.error);else this.toast(next.job.cancelling?'Đã dừng tác vụ.':next.job.phase);
     if(next.job.kind==='usb')void this.loadDevices();if(next.job.kind==='adb')void this.loadAdb();
@@ -166,9 +192,9 @@ export class App implements OnInit,OnDestroy{
   }catch(e){this.error.set(this.message(e));}finally{this.refreshing=false;}
  }
  go(page:Page){this.page.set(page);document.getElementById('main-content')?.scrollTo({top:0});if(page==='connections'&&!this.devices().length)void this.loadDevices();if(page==='settings'&&!this.adb())void this.loadAdb();}
- changed(){this.dirty.set(true);}
+ changed(){this.invalidateProbe();this.updateRuleInfo();this.dirty.set(true);}
  sameAdapter(){return !!this.draft.lan_id&&this.draft.lan_id===this.draft.usb_id;}
- discard(){if(this.state()){this.draft=structuredClone(this.state()!.config);this.draftRevision=this.state()!.configRevision;}this.dirty.set(false);this.ruleEdit=-1;this.rulePattern='';this.ruleError='';}
+ discard(){this.invalidateProbe();if(this.state()){this.draft=structuredClone(this.state()!.config);this.draftRevision=this.state()!.configRevision;}this.dirty.set(false);this.updateRuleInfo();this.ruleEdit=-1;this.rulePattern='';this.ruleError='';}
  async reloadConfig(){if(await this.operation('reload_config',{},'Đã tải cấu hình mới.'))this.discard();}
  message(e:unknown){return e instanceof Error?e.message:typeof e==='string'?e:'Không thể hoàn tất tác vụ. Xem chẩn đoán để biết thêm.';}
  toast(message:string){this.notice.set(message);if(this.toastTimer)clearTimeout(this.toastTimer);this.toastTimer=setTimeout(()=>this.notice.set(''),4500);}
@@ -272,17 +298,17 @@ export class App implements OnInit,OnDestroy{
   const editing=rules[this.ruleEdit];
   moveItemInArray(rules,from,to);
   if(editing)this.ruleEdit=rules.indexOf(editing);
-  this.probeRequest++;
-  this.probeResult=null;
   this.changed();
  }
  private probeRequest=0;
  async probe(){
   this.error.set('');
-  const request=++this.probeRequest;
+  this.invalidateProbe();const request=this.probeRequest;
   try{
-   const result=await this.api.invoke<{route:Route;ruleIndex:number|null}>('try_rule',{config:structuredClone(this.draft),host:this.probeHost});
-   if(request===this.probeRequest)this.probeResult=result;
+   const test=(config:Config)=>this.api.invoke<{route:Route;ruleIndex:number|null}>('try_rule',{config:structuredClone(config),host:this.probeHost});
+   const [draft,saved]=await Promise.all([test(this.draft),test(this.state()!.config)]);
+   if(request===this.probeRequest){this.probeResult=draft;this.savedProbe=saved;}
+
   }catch(e){if(request===this.probeRequest){this.probeResult=null;this.error.set(this.message(e));}}
  }
  async measure(){await this.operation('measure_network',{adapterId:this.speedAdapter});}

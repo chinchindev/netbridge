@@ -2,6 +2,7 @@ use crate::{
     service::AppState,
     stability::{Rates, Report, Retry},
 };
+pub mod incident;
 mod ndis;
 mod socket_history;
 use netbridge::{
@@ -289,17 +290,23 @@ pub fn start_history(state: Arc<AppState>, journal: Arc<Journal>) {
         let mut last_rejected = 0;
         let mut tables: HashMap<&'static str, socket_history::Table> = HashMap::new();
         let mut table_error = None;
+        let (verified_tx, verified_rx) = std::sync::mpsc::channel::<(u64, String)>();
+        let mut verification_key = None;
+        let mut generation = 0u64;
+        let mut last_check: Option<Instant> = None;
+        let mut checking = false;
         loop {
             let Some(app) = state.upgrade() else { break };
-            let (id, view, traffic, armed) = {
+            let (cfg, view, traffic, armed) = {
                 let mut s = app.session.lock().unwrap_or_else(|e| e.into_inner());
-                let id = s.config().usb_id;
+                let cfg = s.config();
                 let view = s.view();
-                if s.reconnect.as_ref().is_some_and(|t| t.0 != id) {
+                if s.reconnect.as_ref().is_some_and(|t| t.0 != cfg.usb_id) {
                     s.reconnect = None
                 }
-                (id, view, s.traffic.clone(), s.reconnect.clone())
+                (cfg, view, s.traffic.clone(), s.reconnect.clone())
             };
+            let id = cfg.usb_id.clone();
             let cards = adapters::enumerate();
             let card = cards
                 .as_ref()
@@ -389,6 +396,63 @@ pub fn start_history(state: Arc<AppState>, journal: Arc<Journal>) {
             let eligible = armed.is_some()
                 && cards.is_ok()
                 && matches!(view.kind.as_str(), "active" | "degraded");
+            let selected = cfg
+                .check_targets
+                .iter()
+                .find(|t| cfg.select(&t.host) == netbridge::policy::Route::Usb);
+            let (host, port) = selected
+                .map(|t| (t.host.as_str(), t.port))
+                .unwrap_or(("speed.cloudflare.com", 443));
+            let key = card
+                .filter(|_| eligible)
+                .map(|a| (a.id.clone(), a.ip, host.to_owned(), port));
+            if !same || verification_key != key {
+                generation = generation.wrapping_add(1);
+                last_check = None;
+                verification_key = key.clone();
+                let label = if key.is_some() {
+                    "Đã có IPv4 · chờ kiểm tra đích"
+                } else if armed.is_some() {
+                    "Chờ card và phiên sẵn sàng"
+                } else {
+                    "Đã dừng kiểm tra nền"
+                };
+                journal
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .transition("Xác minh đường USB", label.into());
+            }
+            if let Ok((ticket, detail)) = verified_rx.try_recv() {
+                checking = false;
+                if ticket == generation && key.is_some() {
+                    journal
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .transition("Xác minh đường USB", detail);
+                }
+            }
+            if !checking && last_check.is_none_or(|t| t.elapsed() >= Duration::from_secs(90)) {
+                if let Some(a) = card.filter(|_| key.is_some()).cloned() {
+                    let name = host.to_owned();
+                    let ticket = generation;
+                    let tx = verified_tx.clone();
+                    checking = true;
+                    last_check = Some(Instant::now());
+                    tauri::async_runtime::spawn(async move {
+                        let result = usb_target_probe(&a, &name, port).await;
+                        let detail = format!(
+                            "{}:{port} · {} ({}) · {}",
+                            name,
+                            a.name,
+                            a.ip,
+                            result.unwrap_or_else(|e| e)
+                        );
+                        let _ = tx.send((ticket, detail));
+                    });
+                }
+            }
             let due = eligible && retry.due(elapsed.as_secs(), card.is_some());
             let mut phase = if armed.is_none() {
                 "Đã tắt"
@@ -563,6 +627,7 @@ pub struct MonitorView {
     #[serde(flatten)]
     snapshot: network_monitor::Snapshot,
     events: Vec<Event>,
+    usb_verification: Option<String>,
     reports: HashMap<String, Report>,
     reconnect: bool,
     targets: Vec<String>,
@@ -593,12 +658,13 @@ pub async fn network_monitor(
             s.reconnect.is_some(),
         )
     };
-    let (events, reports, disk_warning) = {
+    let (events, reports, disk_warning, usb_verification) = {
         let log = journal.0.lock().map_err(|_| "Journal lock")?;
         (
             log.entries.iter().rev().cloned().collect(),
             log.rates.reports.clone(),
             log.disk_warning.clone(),
+            log.last.get("Xác minh đường USB").cloned(),
         )
     };
     tauri::async_runtime::spawn_blocking(move || {
@@ -626,6 +692,7 @@ pub async fn network_monitor(
         let targets = target_names(&cfg);
         MonitorView {
             snapshot,
+            usb_verification,
             events,
             reports,
             reconnect,
@@ -648,6 +715,121 @@ fn step(label: &'static str, status: &'static str, detail: impl Into<String>) ->
         status,
         detail: detail.into(),
     }
+}
+/// Test the saved route on a single TCP socket. TLS uses the original hostname and native trust.
+#[tauri::command]
+pub async fn website_check(
+    state: State<'_, Arc<AppState>>,
+    host: String,
+) -> Result<Vec<Step>, String> {
+    let cfg = {
+        let s = state.session.lock().map_err(|_| "Session lock")?;
+        s.ensure_ready()?;
+        s.config()
+    };
+    inspect_website(&cfg, &host, 443).await
+}
+async fn inspect_website(cfg: &Config, host: &str, port: u16) -> Result<Vec<Step>, String> {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if !netbridge::policy::valid_host(&host) {
+        return Err("Nhập hostname hoặc IPv4 hợp lệ.".into());
+    }
+    let route = cfg.select(&host);
+    let rule = cfg
+        .rules
+        .iter()
+        .position(|r| netbridge::policy::matches(&r.pattern, &host));
+    let path = match route {
+        netbridge::policy::Route::Usb => "USB",
+        netbridge::policy::Route::Lan => "LAN",
+        netbridge::policy::Route::System => "Windows",
+    };
+    let mut steps = vec![step(
+        "Quy tắc đã lưu",
+        "ok",
+        format!(
+            "{host}:{port} · {path} · {}",
+            rule.map_or("mặc định".into(), |i| format!("quy tắc #{}", i + 1))
+        ),
+    )];
+    let mut stage = String::from("DNS");
+    let mut adapter = String::new();
+    let resolved = netbridge::dial::resolve_route(cfg, &host, port, route, |s, a| {
+        stage = s.to_owned();
+        if let Some(a) = a {
+            adapter = a.into()
+        }
+    })
+    .await;
+    let (ips, source) = match resolved {
+        Ok(pair) => pair,
+        Err(e) => {
+            steps.push(step(
+                if stage == "adapter" {
+                    "Card mạng"
+                } else {
+                    "DNS"
+                },
+                "fail",
+                e.to_string(),
+            ));
+            return Ok(steps);
+        }
+    };
+    if ips.is_empty() {
+        steps.push(step("DNS", "fail", "Đích chưa có địa chỉ IPv4"));
+        return Ok(steps);
+    }
+    steps.push(step(
+        if host.parse::<Ipv4Addr>().is_ok() {
+            "IPv4 đích"
+        } else {
+            "DNS"
+        },
+        "ok",
+        ips.iter()
+            .take(8)
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+    ));
+    let socket = match netbridge::dial::connect_resolved(&ips, port, source).await {
+        Ok(s) => s,
+        Err(e) => {
+            steps.push(step("TCP", "fail", e.to_string()));
+            return Ok(steps);
+        }
+    };
+    let local = socket.local_addr().map_err(|e| e.to_string())?;
+    if adapter.is_empty() {
+        adapter = adapters::enumerate()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|a| local.ip() == a.ip)
+            .map_or("Windows".into(), |a| a.name);
+    }
+    steps.push(step(
+        "TCP",
+        "ok",
+        format!(
+            "{adapter} · nguồn {local} → {}",
+            socket.peer_addr().map_err(|e| e.to_string())?
+        ),
+    ));
+    let connector = tokio_native_tls::native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
+    let connector = tokio_native_tls::TlsConnector::from(connector);
+    steps.push(
+        match tokio::time::timeout(Duration::from_secs(8), connector.connect(&host, socket)).await {
+            Ok(Ok(_)) => step(
+                "TLS",
+                "ok",
+                format!("Windows xác minh chứng chỉ cho {host}"),
+            ),
+            Ok(Err(e)) => step("TLS", "fail", e.to_string()),
+            Err(_) => step("TLS", "fail", "Hết thời gian chờ bắt tay TLS"),
+        },
+    );
+    Ok(steps)
 }
 #[tauri::command]
 pub async fn usb_health(
@@ -681,6 +863,24 @@ pub async fn usb_health(
     Ok(steps)
 }
 
+async fn usb_target_probe(a: &Adapter, host: &str, port: u16) -> Result<String, String> {
+    let ips = netbridge::dns::resolve(host, a)
+        .await
+        .map_err(|e| format!("DNS lỗi · {e}"))?;
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        netbridge::dial::connect_resolved(&ips, port, Some(a.ip)),
+    )
+    .await;
+    match result {
+        Ok(Ok(socket)) => Ok(format!(
+            "TCP thành công · {}",
+            socket.peer_addr().map_err(|e| e.to_string())?
+        )),
+        Ok(Err(e)) => Err(format!("TCP lỗi · {e}")),
+        Err(_) => Err("TCP hết thời gian chờ".into()),
+    }
+}
 async fn inspect_health(cfg: Config, target: Option<String>) -> Result<Vec<Step>, String> {
     let selected = match target.as_deref() {
         None | Some(DEFAULT_TARGET) => netbridge::config::CheckTarget {
@@ -764,22 +964,9 @@ async fn inspect_health(cfg: Config, target: Option<String>) -> Result<Vec<Step>
     let t = selected;
     let target = match card {
         Some(a) => {
-            let probe = async {
-                let ips = netbridge::dns::resolve(&t.host, &a).await?;
-                for ip in ips.into_iter().take(3) {
-                    if netbridge::dial::connect_ip((ip, t.port).into(), Some(a.ip))
-                        .await
-                        .is_ok()
-                    {
-                        return Ok(());
-                    }
-                }
-                Err(std::io::Error::other("TCP chưa kết nối được"))
-            };
-            let (status, msg) = match tokio::time::timeout(Duration::from_secs(10), probe).await {
-                Ok(Ok(())) => ("ok", "TCP thành công".into()),
-                Ok(Err(e)) => ("fail", e.to_string()),
-                Err(_) => ("fail", "Hết thời gian chờ".into()),
+            let (status, msg) = match usb_target_probe(&a, &t.host, t.port).await {
+                Ok(msg) => ("ok", msg),
+                Err(e) => ("fail", e),
             };
             step(
                 "Đích qua USB",
@@ -797,6 +984,44 @@ async fn inspect_health(cfg: Config, target: Option<String>) -> Result<Vec<Step>
 mod tests {
     use super::*;
     use netbridge::traffic::Traffic;
+    #[tokio::test]
+    async fn tcp_success_is_preserved_when_tls_handshake_fails() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"not a TLS server").await.unwrap();
+        });
+        let steps = inspect_website(&Config::default(), "127.0.0.1", port)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(steps.iter().any(|s| s.label == "TCP" && s.status == "ok"));
+        assert!(steps.iter().any(|s| s.label == "TLS" && s.status == "fail"));
+    }
+    #[test]
+    #[ignore = "explicit read-only check against the configured host and USB adapter"]
+    fn verify_live_selected_paths() {
+        let cfg = Config::load(&netbridge::config::data_dir().join("config.json")).unwrap();
+        let host = std::env::var("NETBRIDGE_QA_WEBSITE").unwrap();
+        let card = adapters::enumerate()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.id == cfg.usb_id)
+            .unwrap();
+        tauri::async_runtime::block_on(async {
+            for s in inspect_website(&cfg, &host, 443).await.unwrap() {
+                println!("{} {} {}", s.label, s.status, s.detail);
+            }
+            println!(
+                "USB {}",
+                usb_target_probe(&card, "speed.cloudflare.com", 443)
+                    .await
+                    .unwrap()
+            );
+        });
+    }
     #[test]
     fn attributes_only_live_matching_peers_and_known_interface_addresses() {
         let card = Adapter {

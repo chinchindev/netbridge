@@ -38,6 +38,7 @@
  </div>
  <div class="monitor-tools"><button class="button secondary" [disabled]="!snapshot()||reconnectBusy()" [attr.aria-pressed]="snapshot()?.reconnect??false" (click)="toggleReconnect()">{{snapshot()?.reconnect?'Tắt tự nối lại USB':'Bật tự nối lại USB'}}</button>
  <small>Áp dụng cho điện thoại đã ghép trong phiên phân luồng này. Thử tối đa 3 lần khi mất IPv4.</small></div>
+ @if(snapshot()?.reconnect){<p class="monitor-message" role="status">{{snapshot()?.usb_verification || 'Đang chờ xác minh đường USB'}} · Kiểm tra DNS/TCP mỗi 90 giây khi có IPv4.</p>}
  @if(reconnectError()){<p class="monitor-message field-error" role="alert">{{reconnectError()}}</p>}
  @if(healthError()){<p class="monitor-message field-error" role="alert">{{healthError()}}</p>}
  @if(health().length){<ol class="usb-health-list">@for(step of health();track step.label){<li><strong>{{step.label}}</strong><span [class.field-error]="step.status==='fail'">{{step.status==='ok'?'Đạt':step.status==='fail'?'Lỗi':'Chưa rõ'}}</span><small>{{step.detail}}</small></li>}</ol>}
@@ -60,6 +61,12 @@
  <button class="button secondary" [disabled]="!snapshot()?.events?.length" (click)="copy(false)">Sao chép nhật ký</button></div></div>
  @if(folderStatus()){<p class="monitor-message" role="status">{{folderStatus()}}</p>}
  @if(copyStatus() && !copyingReport()){<p class="monitor-message" role="status">{{copyStatus()}}</p>}
+ <div class="monitor-tools"><label for="incident-time">Giờ sự cố (±5 phút)</label><input id="incident-time" type="datetime-local" [disabled]="reviewing()" [ngModel]="incidentTime()" (ngModelChange)="incidentTime.set($event);review.set(null);reviewError.set('')">
+ <nb-select label="Ứng dụng gặp sự cố" [options]="incidentOptions" [disabled]="reviewing()" [ngModel]="incidentApp()" (ngModelChange)="incidentApp.set($event);review.set(null);reviewError.set('')"/>
+ <button class="button secondary" [disabled]="reviewing()||!incidentTime()" (click)="reviewIncident()">{{reviewing()?'Đang đọc trace…':'Xem sự cố'}}</button></div>
+ @if(reviewError()){<p class="monitor-message field-error" role="alert">{{reviewError()}}</p>}
+ @if(review();as history){<div class="incident-results"><p class="monitor-message">{{history.rows.length}} sự kiện · Giờ trên máy. @if(history.omitted){Còn {{history.omitted}} sự kiện cũ hơn.} @if(history.skipped){Bỏ qua {{history.skipped}} dòng trace chưa đọc được.}</p>
+ <ol class="monitor-events">@for(r of history.rows;track $index){<li><time>{{r.time | date:'HH:mm:ss.SSS'}}</time><strong>{{r.kind}}</strong><span>{{r.detail}}</span></li>}@empty{<li>Chưa có sự kiện phù hợp trong trace còn lưu.</li>}</ol></div>}
  <ol class="monitor-events">@for(event of (snapshot()?.events??[]).slice(0,showAllEvents()?200:10);track $index){<li><time>{{event.time*1000 | date:'dd/MM HH:mm:ss'}}</time><strong>{{event.kind}}</strong><span>{{event.detail}}</span></li>}
  @empty{<li>Chưa có sự kiện.</li>}</ol>
  @if((snapshot()?.events?.length??0)>10){<button class="button secondary monitor-more" (click)="showAllEvents.set(!showAllEvents())">{{showAllEvents()?'Thu gọn':'Xem toàn bộ'}}</button>}

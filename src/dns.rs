@@ -52,6 +52,12 @@ pub fn parse(data: &[u8], id: u16) -> io::Result<Vec<Ipv4Addr>> {
             "Truncated DNS response",
         ));
     }
+    if flags & 15 == 5 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "REFUSED (RCODE 5) · máy chủ DNS từ chối truy vấn",
+        ));
+    }
     if flags & 15 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -128,11 +134,18 @@ pub async fn resolve(host: &str, adapter: &Adapter) -> io::Result<Vec<Ipv4Addr>>
                 result => result,
             }
         };
-        match timeout(Duration::from_secs(4), attempt).await {
+        let error = match timeout(Duration::from_secs(4), attempt).await {
             Ok(Ok(v)) => return Ok(v),
-            Ok(Err(e)) => last = e,
-            Err(_) => last = io::Error::new(io::ErrorKind::TimedOut, "Adapter DNS timed out"),
-        }
+            Ok(Err(e)) => e,
+            Err(_) => io::Error::new(io::ErrorKind::TimedOut, "Hết thời gian chờ DNS"),
+        };
+        last = io::Error::new(
+            error.kind(),
+            format!(
+                "{host} qua DNS {server} · {} ({}) · {error}",
+                adapter.name, adapter.ip
+            ),
+        );
     }
     Err(last)
 }
@@ -140,6 +153,13 @@ pub async fn resolve(host: &str, adapter: &Adapter) -> io::Result<Vec<Ipv4Addr>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refused_response_is_distinct_from_unknown_hostname() {
+        let packet = [0, 42, 0x81, 0x85, 0, 0, 0, 0, 0, 0, 0, 0];
+        let e = parse(&packet, 42).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(e.to_string().contains("REFUSED"));
+    }
     #[test]
     fn malformed_dns_never_panics() {
         for n in 0..80 {

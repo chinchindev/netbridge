@@ -31,7 +31,18 @@ pub async fn connect_observed(
     mut observe: impl FnMut(&str, Option<&str>),
 ) -> io::Result<(TcpStream, Route)> {
     let route = config.select(host);
-    let (ips, source) = match route {
+    let (ips, source) = resolve_route(config, host, port, route, &mut observe).await?;
+    observe("TCP", None);
+    Ok((connect_resolved(&ips, port, source).await?, route))
+}
+pub async fn resolve_route(
+    config: &Config,
+    host: &str,
+    port: u16,
+    route: Route,
+    mut observe: impl FnMut(&str, Option<&str>),
+) -> io::Result<(Vec<Ipv4Addr>, Option<Ipv4Addr>)> {
+    Ok(match route {
         Route::System => {
             observe("DNS", None);
             let addresses = timeout(Duration::from_secs(5), lookup_host((host, port)))
@@ -69,12 +80,18 @@ pub async fn connect_observed(
             observe("DNS", Some(&adapter.name));
             (crate::dns::resolve(host, &adapter).await?, Some(adapter.ip))
         }
-    };
-    observe("TCP", None);
+    })
+}
+
+pub async fn connect_resolved(
+    ips: &[Ipv4Addr],
+    port: u16,
+    source: Option<Ipv4Addr>,
+) -> io::Result<TcpStream> {
     let mut error = io::Error::new(io::ErrorKind::NotFound, "No IPv4 address");
-    for ip in ips.into_iter().take(3) {
+    for ip in ips.iter().copied().take(3) {
         match connect_ip(SocketAddr::from((ip, port)), source).await {
-            Ok(s) => return Ok((s, route)),
+            Ok(s) => return Ok(s),
             Err(e) => error = e,
         }
     }

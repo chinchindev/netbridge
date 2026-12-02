@@ -7,7 +7,8 @@ import {Select} from './select';
 interface Counters {id:string;name:string;received:string;sent:string}
 interface Endpoint {pid:number;process:string;local:string;remote:string|null;state:string;app:string;path:string;evidence:string}
 interface Report {name:string;received:number;sent:number;millis:number;peakDown:number;peakUp:number}
-interface Snapshot {reports:Record<string,Report>;reconnect:boolean;interfaces:Counters[];endpoints:Endpoint[];warnings:string[];events:Incident[];targets:string[]}
+interface IncidentReview {rows:{time:number;kind:string;detail:string}[];omitted:number;skipped:number}
+interface Snapshot {usb_verification?:string;reports:Record<string,Report>;reconnect:boolean;interfaces:Counters[];endpoints:Endpoint[];warnings:string[];events:Incident[];targets:string[]}
 interface Incident {time:number;kind:string;detail:string}
 interface HealthStep {label:string;status:'ok'|'fail'|'unknown';detail:string}
 interface Rate {down:number;up:number}
@@ -20,6 +21,21 @@ export class NetworkMonitor implements OnInit,OnDestroy {
  readonly histories=signal(new Map<string,History>());
  readonly adapterId=signal('');
  readonly filter=signal('');
+ private readonly openedAt=new Date();
+ readonly incidentTime=signal(new Date(this.openedAt.getTime()-this.openedAt.getTimezoneOffset()*60000).toISOString().slice(0,16));
+ readonly incidentApp=signal('teams');
+ readonly incidentOptions=[{label:'Teams',value:'teams'},{label:'Tất cả ứng dụng',value:'all'}];
+ readonly reviewing=signal(false);
+ readonly review=signal<IncidentReview|null>(null);
+ readonly reviewError=signal('');
+ async reviewIncident(){
+  const center=new Date(this.incidentTime()).getTime();
+  if(this.reviewing()||!Number.isFinite(center)||center<0)return;
+  this.reviewing.set(true);this.reviewError.set('');this.review.set(null);
+  try{this.review.set(await this.api.invoke<IncidentReview>('incident_review',{center,teamsOnly:this.incidentApp()==='teams'}));}
+  catch(e){this.reviewError.set(String(e));}
+  finally{this.reviewing.set(false);}
+ }
  readonly listeners=signal(false);
  readonly paused=signal(false);
  readonly error=signal('');

@@ -2230,7 +2230,7 @@ dependencies = [
 
 [[package]]
 name = "netbridge-desktop"
-version = "0.12.2"
+version = "0.13.0"
 dependencies = [
  "chrono",
  "netbridge",
@@ -2244,6 +2244,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
+ "tokio-native-tls",
 ]
 
 [[package]]

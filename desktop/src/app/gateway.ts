@@ -1,3 +1,4 @@
+import {covers} from './rule-effects';
 import {Injectable} from '@angular/core';
 import {AppUpdate,Snapshot,Config,Unit,SettingsBackup,ImportPreview,demoTargets} from './model';
 import packageInfo from '../../package.json';
@@ -35,6 +36,8 @@ export class Gateway {
       {pid:121,app:'ms-teams.exe',process:'msedgewebview2.exe',path:'NetBridge → USB · Ethernet 3',evidence:'Tunnel #3 · example.test:443 · quy tắc #1 · IP nguồn 198.51.100.10',local:'127.0.0.1:52100',remote:'127.0.0.1:17890',state:'ESTABLISHED'},
       {pid:420,app:'netbridge.exe',path:'',evidence:'',process:'netbridge.exe',local:'127.0.0.1:17890',remote:null,state:'LISTEN'}],warnings:[]} as T;
    }
+   case 'website_check':return [{label:'Quy tắc đã lưu',status:'ok',detail:'Mô phỏng · '+args['host']+':443'},{label:'DNS',status:'ok',detail:'198.51.100.12'},{label:'TCP',status:'ok',detail:'Ethernet · nguồn 192.0.2.10'},{label:'TLS',status:'ok',detail:'Chứng chỉ mô phỏng'}] as T;
+   case 'incident_review':return {rows:[{time:Date.now(),kind:'windows.state',detail:'ms-teams.exe · ESTABLISHED → CLOSE_WAIT'}],omitted:0,skipped:0} as T;
    case 'usb_health':return [{label:'Điện thoại',status:'ok',detail:'Thiết bị mô phỏng'},{label:'IPv4',status:'ok',detail:'Ethernet 3 · 198.51.100.10'},{label:'Gateway',status:'ok',detail:'198.51.100.1 · 1 ms'},{label:'Đích qua USB',status:'ok',detail:'example.test:443 · TCP thành công'}] as T;
    case 'get_snapshot':return clone(d) as T;
    case 'recover_config':if(args['expectedRevision']!==d.configRevision||!d.recoveryAvailable)throw new Error('Chưa thể phục hồi cấu hình.');d.configError=null;d.recoveryAvailable=false;d.configRevision='recovered';break;
@@ -92,7 +95,7 @@ export class Gateway {
    case 'try_rule':{
     const cfg=args['config'] as Config;const host=String(args['host']).trim().toLowerCase();
     if(!host||/\s/.test(host))throw new Error('Nhập hostname hợp lệ.');
-    const i=cfg.rules.findIndex(r=>r.pattern===host||(r.pattern.startsWith('*.')&&(host===r.pattern.slice(2)||host.endsWith(r.pattern.slice(1)))));
+    const i=cfg.rules.findIndex(r=>covers(r.pattern,host));
     return {route:i<0?'system':cfg.rules[i].route,ruleIndex:i<0?null:i} as T;
    }
    case 'set_unit':d.unit=args['unit'] as Unit;break;

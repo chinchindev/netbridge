@@ -11,6 +11,8 @@ fn main() {
             "open_trace_folder",
             "set_usb_reconnect",
             "usb_health",
+            "website_check",
+            "incident_review",
             "valid_rule",
             "try_rule",
             "get_devices",
