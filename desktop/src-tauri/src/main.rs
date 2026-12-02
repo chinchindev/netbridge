@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod commands;
 mod monitor;
+mod stability;
 mod connection;
 mod service;
 mod settings;
@@ -62,7 +63,9 @@ fn main() {
             commands::stop_routing,
             settings::diagnostic_details,
             monitor::network_monitor,
+            monitor::open_trace_folder,
             monitor::usb_health,
+            monitor::set_usb_reconnect,
             commands::valid_rule,
             commands::try_rule,
             commands::get_devices,
@@ -123,7 +126,7 @@ fn main() {
                         let result = if session.preview {
                             Ok(())
                         } else {
-                            session.stop()
+                            session.stop(if exit {"tray_exit"}else{"tray_stop"})
                         };
                         drop(session);
                         if let Err(error) = result {
@@ -171,6 +174,10 @@ fn main() {
         .build(context)
         .expect("Could not start NetBridge");
     app.run(move |app, event| {
+        if matches!(event,tauri::RunEvent::Exit) {
+            netbridge::network_trace::record("app.exit",serde_json::json!({}));
+            let _=netbridge::network_trace::flush();
+        }
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             if !state.quit_allowed.load(Ordering::Relaxed) && state.hide_on_close() {
                 api.prevent_exit();

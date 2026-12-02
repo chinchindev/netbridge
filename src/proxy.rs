@@ -67,27 +67,33 @@ impl Server {
             runtime.block_on(async move{
             let listener=match TcpListener::from_std(listener){Ok(v)=>v,Err(e)=>{log(&logs,format!("Listener: {e}"));return;}};
             let limit=Arc::new(Semaphore::new(128));
+            crate::network_trace::record("proxy.listening",serde_json::json!({"port":actual}));
             log(&logs,format!("Proxy 127.0.0.1:{actual} đang chạy"));
             loop {
                 tokio::select!{
                     _=shutdown.changed()=>break,
                     incoming=listener.accept()=>{
-                        let Ok((client,peer))=incoming else{break};
-                        let Ok(permit)=limit.clone().try_acquire_owned() else{monitor.reject();drop(client);continue};
-                        let connection_log=connections.clone();let cfg=config.clone();let trace=monitor.begin();trace.update(|r| r.peer=Some(peer));let mut cancel=shutdown.clone();
+                        let (client,peer)=match incoming{Ok(v)=>v,Err(e)=>{
+                            crate::network_trace::record("proxy.accept_error",serde_json::json!({"listener":actual,"error":e.to_string()}));break
+                        }};
+                        let Ok(permit)=limit.clone().try_acquire_owned() else{crate::network_trace::record("proxy.rejected",serde_json::json!({"peer":peer,"listener":actual,"reason":"capacity","limit":128}));monitor.reject();drop(client);continue};
+                        let connection_log=connections.clone();let cfg=config.clone();let trace=monitor.begin();trace.update(|r| r.peer=Some(peer));
+                        crate::network_trace::record("proxy.accept",serde_json::json!({"id":trace.id(),"peer":peer,"listener":actual}));
+                        let mut cancel=shutdown.clone();
                         tokio::spawn(async move{
                             let _permit=permit;
                             tokio::select!{
                                 _=cancel.changed()=>{},
                                 result=handle(client,cfg,&trace,connection_log.as_ref())=>{
                                     if let (Some(logs),Err(error))=(&connection_log,&result){log(logs,format!("Kết nối: {}",error.kind()));}
-                                    trace.outcome(result.map(|_|"closed".into()).unwrap_or_else(|e|e.kind().to_string()));
+                                    trace.outcome(result.map(|_|"closed".into()).unwrap_or_else(|e|e.to_string()));
                                 }
                             }
                         });
                     }
                 }
             }
+            crate::network_trace::record("proxy.listener_stopped",serde_json::json!({"port":actual}));
         })
         });
         Ok(Self {
@@ -122,6 +128,10 @@ async fn handle(
         .clone();
     let upstream = timeout(Duration::from_secs(35), async {
         let byte = client.read_u8().await?;
+        crate::network_trace::record(
+            "proxy.protocol",
+            serde_json::json!({"id":trace.id(),"protocol":if byte==5 {"SOCKS5"}else{"HTTP"}}),
+        );
         if byte == 5 {
             socks(&mut client, &current, trace, connections).await
         } else {
@@ -131,15 +141,17 @@ async fn handle(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Proxy handshake timed out"))??;
     let mut upstream = upstream;
-    let mut downstream = crate::traffic::CountWrites {
+    let downstream = crate::traffic::CountWrites {
         stream: &mut client,
         bytes: &trace.bytes.received,
     };
-    let mut outbound = crate::traffic::CountWrites {
+    let outbound = crate::traffic::CountWrites {
         stream: &mut upstream,
         bytes: &trace.bytes.sent,
     };
     trace.update(|r| r.stage = "tunnel".into());
+    let mut downstream = crate::traffic::SocketTrace::new(downstream, "client", trace.id());
+    let mut outbound = crate::traffic::SocketTrace::new(outbound, "upstream", trace.id());
     tokio::io::copy_bidirectional(&mut downstream, &mut outbound)
         .await
         .map(|_| ())
@@ -187,6 +199,10 @@ async fn outbound(
                     .map(|a| a.ip().to_string())
                     .unwrap_or_default()
             });
+            crate::network_trace::record(
+                "proxy.connected",
+                serde_json::json!({"id":trace.id(),"local":stream.local_addr().ok(),"remote":stream.peer_addr().ok()}),
+            );
             Ok(stream)
         }
         Err(e) => {
@@ -297,7 +313,7 @@ async fn reject(client: &mut TcpStream, code: u16) -> io::Result<TcpStream> {
         .await?;
     Err(io::Error::new(
         io::ErrorKind::ConnectionAborted,
-        "Proxy rejected request",
+        format!("Proxy rejected request (HTTP {code})"),
     ))
 }
 
@@ -351,5 +367,7 @@ async fn socks(
 }
 async fn socks_fail(client: &mut TcpStream, code: u8) -> io::Result<TcpStream> {
     client.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-    Err(io::Error::other("SOCKS connection failed"))
+    Err(io::Error::other(format!(
+        "SOCKS connection failed (reply {code})"
+    )))
 }

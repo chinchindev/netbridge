@@ -147,6 +147,7 @@ fn reserved_export(selected: &std::path::Path, directory: &std::path::Path) -> b
                 "config.json.bak"
                     | "config.json"
                     | "toolbox-preferences.json"
+                    | "network-history.json"
                     | "proxy-backup.json"
                     | "watchdog-result.json"
             ) || (name.starts_with("proxy-backup.") && name.ends_with(".bak"))))

@@ -99,6 +99,12 @@ nb-select{display:inline-block;min-width:0;max-width:100%}
 
 .usb-health-list,.monitor-events{list-style:none;margin:0;padding:0 22px 14px}
 .usb-health-list li,.monitor-events li{display:grid;align-items:baseline;gap:9px 12px;border-top:1px solid var(--line);padding:9px 0;font-size:13px;overflow-wrap:anywhere}
-.usb-health-list li{grid-template-columns:110px 60px 1fr}.monitor-events li{grid-template-columns:65px minmax(72px,110px) 1fr}
+.usb-health-list li{grid-template-columns:110px 60px 1fr}.monitor-events li{grid-template-columns:95px minmax(72px,110px) 1fr}
 .monitor-events time,.usb-health-list small{color:var(--muted);font-size:12px}.monitor-tools label{margin-bottom:0}
 .monitor-table .route-detail{white-space:normal;text-align:left}
+
+.monitor-report{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:1rem;margin:14px 22px 20px}
+.monitor-sample{grid-template-columns:repeat(2,minmax(0,1fr))}
+.monitor-actions{display:flex;flex-wrap:wrap;gap:8px}
+.monitor-report dt{font-size:.82rem;color:var(--muted)}
+.monitor-report dd{margin:.35rem 0 0;font-weight:600;font-variant-numeric:tabular-nums}

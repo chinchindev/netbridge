@@ -1,6 +1,6 @@
 [package]
 name = "netbridge-desktop"
-version = "0.11.0"
+version = "0.12.1"
 edition = "2021"
 rust-version = "1.90"
 
@@ -15,8 +15,10 @@ tauri-plugin-dialog = "=2.8.4"
 netbridge = { path = "../.." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+roxmltree = "0.20"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "process"] }
 
 [profile.release]
 opt-level = 2

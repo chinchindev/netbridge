@@ -82,6 +82,7 @@ pub struct Snapshot {
 }
 pub struct Session {
     pub preview: bool,
+    pub reconnect: Option<Arc<(String, String)>>,
     pub config: SharedConfig,
     pub path: PathBuf,
     pub backup: PathBuf,
@@ -260,6 +261,7 @@ impl Session {
         config.auto_select(&adapters::enumerate().unwrap_or_default());
         Ok(Self {
             preview,
+            reconnect: None,
             config: Arc::new(RwLock::new(config)),
             path,
             backup: netbridge::config::data_dir().join("proxy-backup.json"),
@@ -375,6 +377,13 @@ impl Session {
             return Err("Tắt phiên trước khi thay đổi cổng proxy.".into());
         }
         cfg.save(&self.path).map_err(|e| e.to_string())?;
+        if self
+            .reconnect
+            .as_ref()
+            .is_some_and(|t| t.0 != cfg.usb_id || self.config().adb_path != cfg.adb_path)
+        {
+            self.reconnect = None;
+        }
         self.disk_revision = profile_revision(&self.path)?;
         *self
             .config
@@ -431,8 +440,21 @@ impl Session {
         );
         Ok(())
     }
-    pub fn stop(&mut self) -> Result<(), String> {
+    pub fn stop(&mut self, origin: &str) -> Result<(), String> {
+        netbridge::network_trace::record(
+            "routing.stop_requested",
+            serde_json::json!({"origin":origin,"owned":self.owned(),"reconnect_armed":self.reconnect.is_some()}),
+        );
+        let result = self.stop_routing();
+        netbridge::network_trace::record(
+            "routing.stop_result",
+            serde_json::json!({"origin":origin,"ok":result.is_ok(),"error":result.as_ref().err()}),
+        );
+        result
+    }
+    fn stop_routing(&mut self) -> Result<(), String> {
         self.ensure_live()?;
+        self.reconnect = None;
         if self.proxy_enabled {
             system_proxy::restore(&self.backup).map_err(|e| e.to_string())?;
             let current = system_proxy::read().map_err(|e| {
@@ -562,7 +584,7 @@ impl AppState {
         if self.shutting_down.swap(true, Ordering::SeqCst) {
             return Err("Ứng dụng đang thoát.".into());
         }
-        if let Err(error) = session.stop() {
+        if let Err(error) = session.stop("update") {
             self.abort_shutdown();
             return Err(error);
         }
@@ -653,6 +675,7 @@ impl AppState {
             error: None,
         };
         proxy::log(&self.logs, format!("#{id} {kind} · Bắt đầu"));
+        netbridge::network_trace::record("job.start", serde_json::json!({"job":id,"kind":kind}));
         Ok((id, cancel))
     }
     pub fn progress(&self, id: u64, phase: String) {
@@ -666,6 +689,10 @@ impl AppState {
         let summary;
         if let Ok(mut job) = self.job.lock() {
             if job.id == id {
+                netbridge::network_trace::record(
+                    "job.finish",
+                    serde_json::json!({"job":id,"kind":job.kind,"ok":result.is_ok(),"cancelled":job.cancelling}),
+                );
                 job.active = false;
                 job.error = result.err();
                 job.phase = if job.cancelling {
@@ -751,7 +778,7 @@ mod tests {
         let path = temp();
         let mut session = isolated_session(true, path.clone()).unwrap();
         assert!(session.start().is_err());
-        assert!(session.stop().is_err());
+        assert!(session.stop("test").is_err());
         assert!(session.save(Config::default()).is_err());
         assert!(!path.exists());
         let state = AppState::new(session);
@@ -1050,7 +1077,7 @@ mod tests {
             index: 1,
             ip: "192.0.2.1".parse().unwrap(),
             dns: vec![],
-        gateway: None,
+            gateway: None,
             if_type: 6,
         };
         let saved = session

@@ -40,7 +40,7 @@ pub struct Snapshot {
 fn wide(s: &[u16]) -> String {
     String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())])
 }
-fn interfaces() -> io::Result<Vec<Interface>> {
+pub fn interfaces() -> io::Result<Vec<Interface>> {
     unsafe {
         let mut table = ptr::null_mut();
         let status = GetIfTable2(&mut table);
@@ -236,6 +236,104 @@ fn tcp(
     }
     Err(io::Error::other("TCP table changed repeatedly"))
 }
+fn udp(
+    family: u16,
+    names: &HashMap<u32, (String, u32)>,
+    out: &mut Vec<Endpoint>,
+) -> io::Result<()> {
+    let mut size = 4096;
+    for _ in 0..4 {
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let status = unsafe {
+            GetExtendedUdpTable(
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                family as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let mut push = |pid, local| {
+            out.push(Endpoint {
+                pid,
+                local,
+                remote: None,
+                state: "BOUND",
+                app: application(pid, names),
+                process: names.get(&pid).map(|p| p.0.clone()).unwrap_or_default(),
+                path: String::new(),
+                evidence: String::new(),
+            })
+        };
+        // IP Helper supplies an aligned table in the buffer, with a count followed by rows.
+        unsafe {
+            if family == AF_INET {
+                let t = buffer.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
+                for r in slice::from_raw_parts(
+                    ptr::addr_of!((*t).table).cast::<MIB_UDPROW_OWNER_PID>(),
+                    (*t).dwNumEntries as usize,
+                ) {
+                    push(
+                        r.dwOwningPid,
+                        format!(
+                            "{}:{}",
+                            Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes()),
+                            u16::from_be(r.dwLocalPort as u16)
+                        ),
+                    );
+                }
+            } else {
+                let t = buffer.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>();
+                for r in slice::from_raw_parts(
+                    ptr::addr_of!((*t).table).cast::<MIB_UDP6ROW_OWNER_PID>(),
+                    (*t).dwNumEntries as usize,
+                ) {
+                    push(
+                        r.dwOwningPid,
+                        SocketAddrV6::new(
+                            Ipv6Addr::from(r.ucLocalAddr),
+                            u16::from_be(r.dwLocalPort as u16),
+                            0,
+                            r.dwLocalScopeId,
+                        )
+                        .to_string(),
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+    Err(io::Error::other("UDP table changed repeatedly"))
+}
+
+/// Deliver each table independently so one failed read cannot imply socket closures.
+pub fn sample_socket_tables(
+    mut visit: impl FnMut(&'static str, io::Result<Vec<Endpoint>>),
+) -> io::Result<()> {
+    let names = process_names()?;
+    for (family, proto) in [
+        (AF_INET, "tcp4"),
+        (AF_INET6, "tcp6"),
+        (AF_INET, "udp4"),
+        (AF_INET6, "udp6"),
+    ] {
+        let mut rows = Vec::new();
+        let result = if proto.starts_with("tcp") {
+            tcp(family, &names, &mut rows)
+        } else {
+            udp(family, &names, &mut rows)
+        };
+        visit(proto, result.map(|_| rows));
+    }
+    Ok(())
+}
 pub fn snapshot() -> Snapshot {
     let mut warnings = Vec::new();
     let interfaces = interfaces().unwrap_or_else(|e| {
@@ -260,6 +358,22 @@ pub fn snapshot() -> Snapshot {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observes_udp_bindings_without_claiming_remote_peers() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = socket.local_addr().unwrap().to_string();
+        let mut found = false;
+        super::sample_socket_tables(|name, rows| {
+            if name == "udp4" {
+                found = rows
+                    .unwrap()
+                    .iter()
+                    .any(|r| r.pid == std::process::id() && r.local == local && r.remote.is_none());
+            }
+        })
+        .unwrap();
+        assert!(found);
+    }
     #[test]
     fn reports_the_current_process_and_its_loopback_listener() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

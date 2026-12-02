@@ -3,9 +3,10 @@
  <button class="button secondary" (click)="togglePause()">{{paused()?'Tiếp tục':'Tạm dừng'}}</button></div>
  @if(error()){<p class="monitor-message field-error" role="alert">{{error()}}</p>}
  @for(warning of snapshot()?.warnings;track warning){<p class="monitor-message field-error" role="alert">{{warning}}</p>}
+ @if(options().length){<div class="monitor-tools"><div><label for="monitor-adapter">Card đang theo dõi</label><nb-select inputId="monitor-adapter" label="Card đang theo dõi" [options]="options()" [ngModel]="adapterId()" (ngModelChange)="adapterId.set($event)"/></div></div>}
  @if(current();as card){
- <div class="monitor-traffic">
-  <div><label for="monitor-adapter">Card đang theo dõi</label><nb-select inputId="monitor-adapter" label="Card đang theo dõi" [options]="options()" [ngModel]="adapterId()" (ngModelChange)="adapterId.set($event)"/></div>
+ <div class="monitor-traffic monitor-sample">
+
   <div><small>Nhận / giây</small><strong class="monitor-in">{{bytes(rate()?.down)}}</strong><small>Tổng nhận {{bytes(card.sample.received)}}</small></div>
   <div><small>Gửi / giây</small><strong class="monitor-out">{{bytes(rate()?.up)}}</strong><small>Tổng gửi {{bytes(card.sample.sent)}}</small></div>
  </div>
@@ -15,7 +16,19 @@
  <polyline [attr.points]="lines().down" class="monitor-in"/><polyline [attr.points]="lines().up" class="monitor-out"/></svg>
  <small>{{card.points.length}} mẫu · Đỉnh {{bytes(lines().peak)}}/giây</small></div>
  }@else{<p class="monitor-message muted">Đang thu thập mẫu để vẽ biểu đồ.</p>}
- }@else{<p class="monitor-message muted">{{snapshot()?'Chưa có card mạng đang hoạt động.':'Đang đọc bộ đếm của Windows…'}}</p>}
+ }@else{<p class="monitor-message muted">{{snapshot()?'Card đang chọn chưa có mẫu hiện tại.':'Đang đọc bộ đếm của Windows…'}}</p>}
+</section>
+<section class="panel">
+ <div class="panel-heading"><div><h2>Báo cáo lưu lượng</h2><p>{{report()?.name || 'Card đang chọn'}} · Từ khi mở NetBridge · Thu thập cả khi thu xuống khay</p></div>
+ <button class="button secondary" [disabled]="!report()?.millis" (click)="copy(true)">Sao chép báo cáo</button></div>
+ @if(report();as r){@if(r.millis){
+ <dl class="monitor-report">
+  <div><dt>Trung bình nhận / gửi</dt><dd>{{average(r.received,r.millis)}} / {{average(r.sent,r.millis)}}</dd></div>
+  <div><dt>Đỉnh nhận / gửi</dt><dd>{{mbps(r.peakDown)}} / {{mbps(r.peakUp)}}</dd></div>
+  <div><dt>Tổng nhận / gửi</dt><dd>{{bytes(r.received)}} / {{bytes(r.sent)}}</dd></div>
+  <div><dt>Thời gian có mẫu</dt><dd>{{duration(r.millis)}}</dd></div>
+ </dl>}@else{<p class="monitor-message muted">Đang chờ hai mẫu liên tiếp.</p>}}
+ @if(copyStatus() && copyingReport()){<p class="monitor-message" role="status">{{copyStatus()}}</p>}
 </section>
 <section class="panel">
  <div class="panel-heading"><div><h2>Sức khỏe đường USB</h2><p>Kiểm tra điện thoại, IPv4, gateway và TCP qua card USB trong profile.@if(checked()){ Lần kiểm tra {{checked()}}.}</p></div></div>
@@ -23,6 +36,9 @@
   @if(healthOptions().length){<label for="health-target">Đích kiểm tra</label><nb-select inputId="health-target" label="Đích kiểm tra USB" [options]="healthOptions()" [ngModel]="healthTarget()" (ngModelChange)="setHealthTarget($event)" [disabled]="checking()"/>}
   <button class="button secondary" (click)="checkUsb()" [disabled]="checking()">{{checking()?'Đang kiểm tra…':'Kiểm tra đường USB'}}</button>
  </div>
+ <div class="monitor-tools"><button class="button secondary" [disabled]="!snapshot()||reconnectBusy()" [attr.aria-pressed]="snapshot()?.reconnect??false" (click)="toggleReconnect()">{{snapshot()?.reconnect?'Tắt tự nối lại USB':'Bật tự nối lại USB'}}</button>
+ <small>Áp dụng cho điện thoại đã ghép trong phiên phân luồng này. Thử tối đa 3 lần khi mất IPv4.</small></div>
+ @if(reconnectError()){<p class="monitor-message field-error" role="alert">{{reconnectError()}}</p>}
  @if(healthError()){<p class="monitor-message field-error" role="alert">{{healthError()}}</p>}
  @if(health().length){<ol class="usb-health-list">@for(step of health();track step.label){<li><strong>{{step.label}}</strong><span [class.field-error]="step.status==='fail'">{{step.status==='ok'?'Đạt':step.status==='fail'?'Lỗi':'Chưa rõ'}}</span><small>{{step.detail}}</small></li>}</ol>}
 </section>
@@ -39,8 +55,12 @@
  @if(rows().length>limit()){<button class="button secondary monitor-more" (click)="limit.set(limit()+50)">Xem thêm 50 dòng</button>}
 </section>
 <section class="panel">
- <div class="panel-heading"><div><h2>Dòng thời gian sự cố</h2><p>Trong phiên NetBridge này · tối đa 200 sự kiện</p></div></div>
- <ol class="monitor-events">@for(event of (snapshot()?.events??[]).slice(0,showAllEvents()?200:10);track $index){<li><time>{{event.time*1000 | date:'HH:mm:ss'}}</time><strong>{{event.kind}}</strong><span>{{event.detail}}</span></li>}
+ <div class="panel-heading"><div><h2>Dòng thời gian sự cố</h2><p>Lưu trên máy · 200 sự kiện gần nhất · Có thể chứa tên miền và IP</p></div>
+ <div class="monitor-actions"><button class="button secondary" (click)="openTraceFolder()">Mở thư mục trace</button>
+ <button class="button secondary" [disabled]="!snapshot()?.events?.length" (click)="copy(false)">Sao chép nhật ký</button></div></div>
+ @if(folderStatus()){<p class="monitor-message" role="status">{{folderStatus()}}</p>}
+ @if(copyStatus() && !copyingReport()){<p class="monitor-message" role="status">{{copyStatus()}}</p>}
+ <ol class="monitor-events">@for(event of (snapshot()?.events??[]).slice(0,showAllEvents()?200:10);track $index){<li><time>{{event.time*1000 | date:'dd/MM HH:mm:ss'}}</time><strong>{{event.kind}}</strong><span>{{event.detail}}</span></li>}
  @empty{<li>Chưa có sự kiện.</li>}</ol>
  @if((snapshot()?.events?.length??0)>10){<button class="button secondary monitor-more" (click)="showAllEvents.set(!showAllEvents())">{{showAllEvents()?'Thu gọn':'Xem toàn bộ'}}</button>}
 </section>

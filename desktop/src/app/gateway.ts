@@ -18,15 +18,18 @@ export class Gateway {
   targets:[],speeds:[],logs:['NetBridge sẵn sàng. Dữ liệu trong trình duyệt là mô phỏng.'],unit:'Mbps',adbLatest:null
  };
  private timer:ReturnType<typeof setTimeout>|undefined;
+ private demoReconnect=false;
  private appUpdate:AppUpdate={status:'',version:null,notes:null,downloaded:0,total:null,error:null};
  constructor(){if(!this.native){const scenario=new URLSearchParams(location.search).get('scenario');if(scenario==='multiple-usb'||scenario==='paired-usb')this.demo.adapters.push({...this.demo.adapters[1],id:'demo-second',name:'Ethernet 4',ip:'203.0.113.10'});if(scenario==='external-config'||scenario==='config-error-external-fix')this.demo.configChanged=true;if(scenario==='empty-settings'){this.demo.config.rules=[];this.demo.config.check_targets=[];}if(scenario?.startsWith('config-error')){this.demo.configError='Cấu hình JSON không hợp lệ.';this.demo.recoveryAvailable=scenario==='config-error';this.demo.configRevision='broken';}}}
  async invoke<T>(command:string,args:Record<string,unknown>={}):Promise<T>{
   if(this.native){const {invoke}=await import('@tauri-apps/api/core');return invoke<T>(command,args);}
   const d=this.demo;
   switch(command){
+   case 'set_usb_reconnect':if(args['enabled']&&!d.session.owned)throw new Error('Bật phân luồng trước khi bật tự nối lại.');this.demoReconnect=Boolean(args['enabled']);return this.demoReconnect as T;
+   case 'open_trace_folder':throw new Error('Thư mục trace chỉ có trong ứng dụng Windows.');
    case 'network_monitor':{
     const tick=Math.floor(performance.now());
-    return {interfaces:d.adapters.map((a,i)=>({id:a.id,name:a.name,received:String(tick*(i+1)*32),sent:String(tick*(i+1)*8)})),
+    return {reconnect:this.demoReconnect,reports:Object.fromEntries(d.adapters.map((a,i)=>[a.id,{name:a.name,received:tick*(i+1)*32,sent:tick*(i+1)*8,millis:tick,peakDown:(i+1)*40000,peakUp:(i+1)*10000}])),interfaces:d.adapters.map((a,i)=>({id:a.id,name:a.name,received:String(tick*(i+1)*32),sent:String(tick*(i+1)*8)})),
      targets:['example.test:443 · Web'],events:[{time:Math.floor(Date.now()/1000),kind:'USB / IPv4',detail:'Ethernet 3 · 198.51.100.10'}],
      endpoints:[{pid:120,app:'example.exe',path:'Trực tiếp → LAN · Ethernet',evidence:'IP nguồn TCP 192.0.2.10',process:'example.exe',local:'192.0.2.10:51000',remote:'198.51.100.20:443',state:'ESTABLISHED'},
       {pid:121,app:'ms-teams.exe',process:'msedgewebview2.exe',path:'NetBridge → USB · Ethernet 3',evidence:'Tunnel #3 · example.test:443 · quy tắc #1 · IP nguồn 198.51.100.10',local:'127.0.0.1:52100',remote:'127.0.0.1:17890',state:'ESTABLISHED'},
@@ -69,7 +72,7 @@ export class Gateway {
    }
    case 'reload_config':d.configChanged=false;d.configError=null;d.recoveryAvailable=false;d.targets=[];break;
    case 'start_routing':d.session={kind:'active',owned:true,label:'Đang phân luồng',detail:'Phiên mô phỏng. Không thay đổi proxy Windows.',endpoint:d.session.endpoint};break;
-   case 'stop_routing':d.session={...d.session,kind:'inactive',owned:false,label:'Đang dùng mạng Windows',detail:'Phiên mô phỏng đã tắt.'};break;
+   case 'stop_routing':this.demoReconnect=false;d.session={...d.session,kind:'inactive',owned:false,label:'Đang dùng mạng Windows',detail:'Phiên mô phỏng đã tắt.'};break;
    case 'get_devices':{
     const scenario=new URLSearchParams(location.search).get('scenario');
     const first={serial:'DEMO-USB-001',model:'Android_USB',state:'device',usb:true,adapterIds:scenario==='multiple-usb'?[]:['demo-usb']};

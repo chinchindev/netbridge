@@ -87,7 +87,7 @@ impl Traffic {
     pub fn begin(&self) -> Trace {
         let mut h = self.0.lock().unwrap_or_else(|e| e.into_inner());
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1,Ordering::Relaxed);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let bytes = Arc::new(Bytes::default());
         h.active.insert(
             id,
@@ -137,8 +137,15 @@ impl Trace {
             .active
             .get_mut(&self.id)
         {
-            update(&mut row.row)
+            let stage = row.row.stage.clone();
+            update(&mut row.row);
+            if stage != row.row.stage {
+                crate::network_trace::record("proxy.stage", &row.snapshot());
+            }
         }
+    }
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
     pub fn outcome(&self, result: String) {
         self.update(|row| {
@@ -159,6 +166,7 @@ impl Drop for Trace {
             if h.finished.len() == 250 {
                 h.finished.pop_front();
             }
+            crate::network_trace::record("proxy.close", &row);
             h.finished.push_back(row);
         }
     }
@@ -195,5 +203,78 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountWrites<'_, T> {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut *self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Records the side and operation observed by NetBridge when a tunnel half closes.
+pub(crate) struct SocketTrace<T> {
+    stream: T,
+    side: &'static str,
+    id: u64,
+    eof: bool,
+}
+impl<T> SocketTrace<T> {
+    pub(crate) fn new(stream: T, side: &'static str, id: u64) -> Self {
+        Self {
+            stream,
+            side,
+            id,
+            eof: false,
+        }
+    }
+    fn error(&self, op: &str, e: &io::Error) {
+        crate::network_trace::record(
+            "proxy.io_error",
+            serde_json::json!({"id":self.id,"side":self.side,"operation":op,"error":e.kind().to_string(),"os_code":e.raw_os_error()}),
+        );
+    }
+}
+impl<T: AsyncRead + Unpin> AsyncRead for SocketTrace<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let remaining = buf.remaining();
+        let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+        match &result {
+            Poll::Ready(Ok(())) if !self.eof && remaining > 0 && remaining == buf.remaining() => {
+                self.eof = true;
+                crate::network_trace::record(
+                    "proxy.eof",
+                    serde_json::json!({"id":self.id,"side":self.side}),
+                );
+            }
+            Poll::Ready(Err(e)) => self.error("read", e),
+            _ => {}
+        }
+        result
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for SocketTrace<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.stream).poll_write(cx, buf);
+        if let Poll::Ready(Err(e)) = &result {
+            self.error("write", e)
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_flush(cx);
+        if let Poll::Ready(Err(e)) = &result {
+            self.error("flush", e)
+        }
+        result
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        if let Poll::Ready(Err(e)) = &result {
+            self.error("shutdown", e)
+        }
+        result
     }
 }

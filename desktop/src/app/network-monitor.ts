@@ -6,7 +6,8 @@ import {Select} from './select';
 
 interface Counters {id:string;name:string;received:string;sent:string}
 interface Endpoint {pid:number;process:string;local:string;remote:string|null;state:string;app:string;path:string;evidence:string}
-interface Snapshot {interfaces:Counters[];endpoints:Endpoint[];warnings:string[];events:Incident[];targets:string[]}
+interface Report {name:string;received:number;sent:number;millis:number;peakDown:number;peakUp:number}
+interface Snapshot {reports:Record<string,Report>;reconnect:boolean;interfaces:Counters[];endpoints:Endpoint[];warnings:string[];events:Incident[];targets:string[]}
 interface Incident {time:number;kind:string;detail:string}
 interface HealthStep {label:string;status:'ok'|'fail'|'unknown';detail:string}
 interface Rate {down:number;up:number}
@@ -24,7 +25,53 @@ export class NetworkMonitor implements OnInit,OnDestroy {
  readonly error=signal('');
  readonly limit=signal(50);
  readonly updated=signal('');
- readonly options=computed(()=>this.snapshot()?.interfaces.map(a=>({label:a.name,value:a.id}))??[]);
+ readonly options=computed(()=>{
+  const snapshot=this.snapshot();
+  if(!snapshot)return [];
+  const active=new Set(snapshot.interfaces.map(a=>a.id));
+  return [...snapshot.interfaces.map(a=>({label:a.name,value:a.id})),...Object.entries(snapshot.reports).filter(([id])=>!active.has(id)).map(([id,r])=>({label:r.name+' · đã ngắt',value:id}))];
+ });
+ readonly report=computed(()=>this.snapshot()?.reports[this.adapterId()]);
+ readonly reconnectBusy=signal(false);
+ readonly reconnectError=signal('');
+ readonly folderStatus=signal('');
+ async openTraceFolder(){
+  this.folderStatus.set('');
+  try{await this.api.invoke('open_trace_folder');}
+  catch(e){this.folderStatus.set(e instanceof Error?e.message:String(e));}
+ }
+ readonly copyStatus=signal('');
+ readonly copyingReport=signal(true);
+ async toggleReconnect(){
+  if(this.reconnectBusy())return;
+  this.reconnectBusy.set(true);this.reconnectError.set('');
+  try{
+   const enabled=await this.api.invoke<boolean>('set_usb_reconnect',{enabled:!this.snapshot()?.reconnect});
+   this.generation++;
+   this.snapshot.update(s=>s?{...s,reconnect:enabled}:s);
+  }catch(e){this.reconnectError.set(String(e));}finally{this.reconnectBusy.set(false);}
+ }
+ mbps(bytesPerSecond:number){return (bytesPerSecond*8/1_000_000).toLocaleString('vi-VN',{maximumFractionDigits:3})+' Mbps';}
+ average(bytes:number,ms:number){return ms?this.mbps(bytes*1000/ms):'—';}
+ duration(ms:number){const s=Math.floor(ms/1000);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':');}
+ async copy(report:boolean){
+  this.copyStatus.set('');this.copyingReport.set(report);
+  const s=this.snapshot();
+  if(!s)return;
+  let lines:string[];
+  if(report){
+   const r=this.report();
+   if(!r?.millis)return;
+   lines=['NetBridge · Báo cáo lưu lượng · '+new Date().toISOString(),r.name+' · '+this.duration(r.millis),
+    'Trung bình nhận / gửi · '+this.average(r.received,r.millis)+' / '+this.average(r.sent,r.millis),
+    'Đỉnh nhận / gửi · '+this.mbps(r.peakDown)+' / '+this.mbps(r.peakUp),
+    'Tổng nhận / gửi · '+this.bytes(r.received)+' / '+this.bytes(r.sent)];
+  }else{
+   lines=s.events.map(e=>[new Date(e.time*1000).toISOString(),e.kind,e.detail].join(' · '));
+  }
+  try{await navigator.clipboard.writeText(lines.join('\n'));this.copyStatus.set(report?'Đã sao chép báo cáo.':'Đã sao chép nhật ký.');}
+  catch{this.copyStatus.set('Chưa sao chép được. Kiểm tra quyền clipboard.');}
+ }
  readonly current=computed(()=>this.histories().get(this.adapterId()));
  readonly rate=computed(()=>this.current()?.points.at(-1));
  readonly lines=computed(()=>{
@@ -94,7 +141,7 @@ export class NetworkMonitor implements OnInit,OnDestroy {
     next.set(a.id,{sample:a,time:now,points});
    }
    this.histories.set(next);
-   if(!next.has(this.adapterId()))this.adapterId.set(data.interfaces[0]?.id??'');
+   if(!next.has(this.adapterId())&&!data.reports[this.adapterId()])this.adapterId.set(data.interfaces[0]?.id??Object.keys(data.reports)[0]??'');
    const target=data.targets.includes(this.healthTarget())?this.healthTarget():(data.targets[0]??'');
    if(target!==this.healthTarget())this.setHealthTarget(target);
    this.snapshot.set(data);this.error.set('');this.updated.set(new Date().toLocaleTimeString('vi-VN'));

@@ -38,3 +38,36 @@ test('Teams includes WebView2 tunnel evidence, USB checks and the incident timel
  await page.locator('.usb-health-list').scrollIntoViewIfNeeded();
  await page.screenshot({path:testInfo.outputPath('evidence.png')});
 });
+
+test('reports adapter throughput and controls reconnect for this session', async({page,context},testInfo)=>{
+ await context.grantPermissions(['clipboard-read','clipboard-write']);
+ await page.goto('/');
+ await page.getByRole('button',{name:'Giám sát mạng',exact:true}).click();
+ await expect(page.getByRole('heading',{name:'Báo cáo lưu lượng'})).toBeVisible({timeout:2500});
+ await expect(page.getByText('Trung bình nhận / gửi')).toBeVisible();
+ const toggle=page.getByRole('button',{name:'Bật tự nối lại USB'});
+ await toggle.click();
+ await expect(page.getByRole('alert')).toContainText('Bật phân luồng trước');
+ await page.getByRole('button',{name:'Tổng quan',exact:true}).click();
+ await page.getByRole('button',{name:'Bật phân luồng',exact:true}).click();
+ await page.getByRole('button',{name:'Giám sát mạng',exact:true}).click();
+ await toggle.click();
+ await expect(page.getByRole('button',{name:'Tắt tự nối lại USB'})).toBeVisible();
+ await page.getByRole('button',{name:'Sao chép báo cáo'}).click();
+ await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toContain('Trung bình nhận / gửi');
+ await page.getByRole('button',{name:'Sao chép nhật ký'}).click();
+ await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toContain('USB / IPv4');
+ await page.getByRole('button',{name:'Tắt tự nối lại USB'}).click();
+ await expect(toggle).toBeVisible();
+ await page.getByRole('heading',{name:'Báo cáo lưu lượng'}).scrollIntoViewIfNeeded();
+ await page.screenshot({path:testInfo.outputPath('report.png')});
+});
+
+test('opens detailed trace from the incident timeline',async({page},testInfo)=>{
+ await page.goto('/');
+ await page.getByRole('button',{name:'Giám sát mạng',exact:true}).click();
+ await page.getByRole('heading',{name:'Dòng thời gian sự cố'}).scrollIntoViewIfNeeded();
+ await page.screenshot({path:testInfo.outputPath('trace.png')});
+ await page.getByRole('button',{name:'Mở thư mục trace'}).click({timeout:2500});
+ await expect(page.getByRole('status')).toContainText('ứng dụng Windows');
+});

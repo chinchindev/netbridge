@@ -68,7 +68,7 @@ pub async fn stop_routing(state: State<'_, Arc<AppState>>) -> Result<(), String>
             .session
             .lock()
             .map_err(|_| "Session lock".to_string())?
-            .stop()
+            .stop("user_stop")
     })
     .await
     .map_err(|e| e.to_string())?
@@ -165,7 +165,18 @@ pub fn tether(
         state.inner().clone(),
         "usb",
         move |app, state, id, _| {
-            let cfg = state.session.lock().map_err(|_| "Session lock")?.config();
+            let cfg = {
+                let mut session = state.session.lock().map_err(|_| "Session lock")?;
+                if !connect
+                    && session
+                        .reconnect
+                        .as_ref()
+                        .is_some_and(|target| target.1.eq_ignore_ascii_case(&serial))
+                {
+                    session.reconnect = None;
+                }
+                session.config()
+            };
             state.progress(
                 id,
                 if connect {
@@ -176,6 +187,10 @@ pub fn tether(
                 .into(),
             );
             signal(app, id);
+            netbridge::network_trace::record(
+                "usb.tether_request",
+                serde_json::json!({"job":id,"origin":"user","enable":connect,"adapter_in_profile":cfg.usb_id}),
+            );
             let message = netbridge::devices::set_tether(&cfg.adb_path, &serial, connect)
                 .map_err(|e| e.to_string())?;
             state.progress(id, message);
@@ -343,6 +358,10 @@ pub fn cancel_job(state: State<'_, Arc<AppState>>, job_id: u64) -> Result<(), St
         .lock()
         .map_err(|_| "Cancel lock")?
         .store(true, Ordering::Relaxed);
+    netbridge::network_trace::record(
+        "job.cancel",
+        serde_json::json!({"job":job_id,"kind":job.kind}),
+    );
     job.cancelling = true;
     job.phase = "Đang dừng, chờ yêu cầu hiện tại hoàn tất…".into();
     Ok(())
@@ -366,7 +385,7 @@ pub async fn exit_app(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result
                 .session
                 .lock()
                 .map_err(|_| "Session lock".to_string())?
-                .stop()
+                .stop("app_exit")
         })
         .await
         .map_err(|e| e.to_string())

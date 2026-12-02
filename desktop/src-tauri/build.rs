@@ -8,6 +8,8 @@ fn main() {
             "stop_routing",
             "diagnostic_details",
             "network_monitor",
+            "open_trace_folder",
+            "set_usb_reconnect",
             "usb_health",
             "valid_rule",
             "try_rule",

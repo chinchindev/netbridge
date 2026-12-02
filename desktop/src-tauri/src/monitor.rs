@@ -1,20 +1,25 @@
-use crate::service::AppState;
+use crate::{
+    service::AppState,
+    stability::{Rates, Report, Retry},
+};
+mod ndis;
+mod socket_history;
 use netbridge::{
     adapters::{self, Adapter},
     config::Config,
     network_monitor::{self, Endpoint},
     traffic::Connection,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::State;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 pub struct Event {
     time: u64,
     kind: String,
@@ -25,6 +30,9 @@ struct Log {
     entries: VecDeque<Event>,
     last: HashMap<String, String>,
     seen: HashSet<u64>,
+    revision: u64,
+    rates: Rates,
+    disk_warning: Option<String>,
 }
 #[derive(Default)]
 pub struct Journal(Mutex<Log>);
@@ -36,14 +44,23 @@ fn now() -> u64 {
 }
 impl Log {
     fn add(&mut self, time: u64, kind: &str, detail: String) {
-        if self.entries.len() >= 200 {
+        netbridge::network_trace::record(
+            "monitor.event",
+            serde_json::json!({"time":time,"kind":kind,"detail":detail}),
+        );
+        self.revision = self.revision.wrapping_add(1);
+        let position = self.entries.partition_point(|e| e.time <= time);
+        self.entries.insert(
+            position,
+            Event {
+                time,
+                kind: kind.into(),
+                detail: detail.chars().take(512).collect(),
+            },
+        );
+        if self.entries.len() > 200 {
             self.entries.pop_front();
         }
-        self.entries.push_back(Event {
-            time,
-            kind: kind.into(),
-            detail,
-        });
     }
     fn transition(&mut self, kind: &str, value: String) {
         if self.last.get(kind) == Some(&value) {
@@ -57,7 +74,8 @@ impl Log {
         self.transition("USB / IPv4", usb);
         let mut current = HashSet::new();
         for row in rows.iter().rev().filter(|r| {
-            matches!(r.stage.as_str(), "DNS" | "TCP" | "adapter")
+            matches!(r.stage.as_str(), "DNS" | "TCP" | "adapter" | "tunnel")
+                && r.result != "closed"
                 && !r.result.is_empty()
                 && r.result != "session stopped"
         }) {
@@ -66,46 +84,391 @@ impl Log {
                 self.add(
                     row.started.saturating_add((row.elapsed_ms / 1000) as u64),
                     &row.stage,
-                    format!("{}:{} · {}", row.host, row.port, row.result),
+                    format!(
+                        "#{} · {}:{} · {} · nguồn {} · {} ms · {}",
+                        row.id,
+                        row.host,
+                        row.port,
+                        row.route.map_or("?", |r| match r {
+                            netbridge::policy::Route::Usb => "USB",
+                            netbridge::policy::Route::Lan => "LAN",
+                            netbridge::policy::Route::System => "Windows",
+                        }),
+                        if row.source.is_empty() {
+                            "?"
+                        } else {
+                            &row.source
+                        },
+                        row.elapsed_ms,
+                        row.result
+                    ),
                 );
             }
         }
         self.seen = current;
     }
 }
+type Target = Arc<(String, String)>;
+
+#[tauri::command]
+pub fn open_trace_folder(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state
+        .session
+        .lock()
+        .map_err(|_| "Session lock")?
+        .ensure_live()?;
+    let path = netbridge::config::data_dir().join("trace");
+    if !path.is_dir() {
+        return Err("Thư mục trace chưa sẵn sàng.".into());
+    }
+    let root = std::env::var_os("SystemRoot").ok_or("Thiếu SystemRoot")?;
+    std::process::Command::new(std::path::PathBuf::from(root).join("explorer.exe"))
+        .arg(path)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_usb_reconnect(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut s = state.session.lock().map_err(|_| "Session lock")?;
+        if !enabled {
+            netbridge::network_trace::record(
+                "usb.reconnect_setting",
+                serde_json::json!({"enabled":false,"origin":"user"}),
+            );
+            s.reconnect = None;
+            return Ok(false);
+        }
+        s.ensure_ready()?;
+        if !matches!(s.view().kind.as_str(), "active" | "degraded") {
+            return Err("Bật phân luồng trước khi bật tự nối lại.".into());
+        }
+        let cfg = s.config();
+        let ids = netbridge::usb_identity::read();
+        let owner = ids
+            .serial(&cfg.usb_id)
+            .ok_or("Chưa xác định được điện thoại của card USB trong profile.")?;
+        let serial = netbridge::devices::list(&cfg.adb_path)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|p| p.usb && p.state == "device" && p.serial.eq_ignore_ascii_case(owner))
+            .ok_or("Điện thoại của card chưa sẵn sàng qua ADB.")?
+            .serial;
+        if !adapters::enumerate()
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|a| a.id == cfg.usb_id && a.is_usb_network())
+        {
+            return Err("Cần card USB đang có IPv4 để bật tự nối lại.".into());
+        }
+        netbridge::network_trace::record(
+            "usb.reconnect_setting",
+            serde_json::json!({"enabled":true,"origin":"user","adapter":cfg.usb_id}),
+        );
+        s.reconnect = Some(Arc::new((cfg.usb_id, serial)));
+        Ok(true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn recover(
+    app: &AppState,
+    target: &Target,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<String, String> {
+    let validate = |s: &crate::service::Session| {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst)
+            || !s.reconnect.as_ref().is_some_and(|t| Arc::ptr_eq(t, target))
+            || s.config().usb_id != target.0
+            || !matches!(s.view().kind.as_str(), "active" | "degraded")
+        {
+            return Err("Phiên hoặc card đã thay đổi. Đã dừng lần thử.".to_owned());
+        }
+        Ok(())
+    };
+    let adb = {
+        let s = app.session.lock().map_err(|_| "Session lock")?;
+        validate(&s)?;
+        s.config().adb_path
+    };
+    let online = || {
+        adapters::enumerate()
+            .map(|v| v.iter().any(|a| a.id == target.0))
+            .map_err(|e| e.to_string())
+    };
+    if online()? {
+        return Ok("IPv4 đã trở lại.".into());
+    }
+    if netbridge::devices::usb_state(&adb, &target.1)
+        .map_err(|_| "Chưa đọc được tethering qua ADB của điện thoại đã ghép.")?
+        .enabled
+    {
+        return Ok("Tethering đang bật. Đang chờ Windows cấp lại IPv4.".into());
+    }
+    let s = app.session.lock().map_err(|_| "Session lock")?;
+    validate(&s)?;
+    if online()? {
+        return Ok("IPv4 đã trở lại.".into());
+    }
+    netbridge::network_trace::record(
+        "usb.tether_request",
+        serde_json::json!({"origin":"recovery","enable":true,"adapter":target.0}),
+    );
+    netbridge::devices::set_tether(&adb, &target.1, true)
+        .map_err(|_| "Điện thoại chưa xác nhận bật lại tethering.".to_owned())
+}
+
+fn read_history(path: &std::path::Path) -> std::io::Result<VecDeque<Event>> {
+    use std::io::{Error, ErrorKind};
+    let bytes = match netbridge::storage::read_limited(path, 1024 * 1024) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(VecDeque::new()),
+        other => other?,
+    };
+    let mut events: Vec<Event> = serde_json::from_slice(&bytes).map_err(Error::other)?;
+    events.sort_by_key(|e| e.time);
+    Ok(events
+        .into_iter()
+        .rev()
+        .take(200)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect())
+}
+
 pub fn start_history(state: Arc<AppState>, journal: Arc<Journal>) {
     if state.session.lock().map_or(true, |s| s.preview) {
         return;
     }
+    let directory = netbridge::config::data_dir();
+    let trace_start = netbridge::network_trace::start(directory.join("trace"));
+    let path = directory.join("network-history.json");
+    let writable = {
+        let mut log = journal.0.lock().unwrap_or_else(|e| e.into_inner());
+        let writable = match read_history(&path) {
+            Ok(entries) => {
+                log.entries = entries;
+                true
+            }
+            Err(e) => {
+                log.disk_warning = Some(format!(
+                    "Chưa đọc được network-history.json. Nhật ký mới chỉ giữ trong phiên: {e}"
+                ));
+                false
+            }
+        };
+        log.add(
+            now(),
+            "NetBridge",
+            format!("Mở phiên {}", env!("CARGO_PKG_VERSION")),
+        );
+        let trace_detail = match trace_start {
+            Ok(()) => r"Trace chi tiết: %LOCALAPPDATA%\NetBridge\trace\current.jsonl".to_owned(),
+            Err(error) => format!("Không khởi động được trace: {error}"),
+        };
+        log.add(now(), "NetBridge", trace_detail);
+        writable
+    };
+    ndis::start(Arc::downgrade(&state), journal.clone());
     let state = Arc::downgrade(&state);
-    std::thread::spawn(move || loop {
-        let Some(app) = state.upgrade() else { break };
-        let observation = app
-            .session
-            .lock()
-            .ok()
-            .map(|s| (s.config().usb_id, s.view().label, s.traffic.clone()));
-        drop(app);
-        if let Some((id, proxy, traffic)) = observation {
-            let usb = if id.is_empty() {
-                "Chưa chọn card USB".into()
-            } else {
-                match adapters::enumerate() {
-                    Ok(list) => list.into_iter().find(|a| a.id == id).map_or_else(
-                        || "Card đã chọn mất kết nối hoặc chưa có IPv4".into(),
-                        |a| format!("{} · {}", a.name, a.ip),
-                    ),
-                    Err(e) => format!("Không đọc được card: {e}"),
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut last_write = None;
+        let mut written = 0;
+        let mut write_interval = Duration::from_secs(5);
+        let mut target: Option<Target> = None;
+        let mut retry = Retry::default();
+        let mut lost: Option<(String, Instant)> = None;
+        let mut last_rejected = 0;
+        let mut tables: HashMap<&'static str, socket_history::Table> = HashMap::new();
+        let mut table_error = None;
+        loop {
+            let Some(app) = state.upgrade() else { break };
+            let (id, view, traffic, armed) = {
+                let mut s = app.session.lock().unwrap_or_else(|e| e.into_inner());
+                let id = s.config().usb_id;
+                let view = s.view();
+                if s.reconnect.as_ref().is_some_and(|t| t.0 != id) {
+                    s.reconnect = None
                 }
+                (id, view, s.traffic.clone(), s.reconnect.clone())
             };
-            let rows = traffic.snapshot().rows;
+            let cards = adapters::enumerate();
+            let card = cards
+                .as_ref()
+                .ok()
+                .and_then(|list| list.iter().find(|a| a.id == id));
+            let usb = match (&cards, card) {
+                (_, _) if id.is_empty() => "Chưa chọn card USB".into(),
+                (_, Some(a)) => format!(
+                    "{} · {} · gateway {}",
+                    a.name,
+                    a.ip,
+                    a.gateway.map_or_else(|| "—".into(), |g| g.to_string())
+                ),
+                (Err(e), _) => format!("Không đọc được card: {e}"),
+                _ => "Card đã chọn mất kết nối hoặc chưa có IPv4".into(),
+            };
+            let elapsed = start.elapsed();
+            let counters = network_monitor::interfaces();
+            let inventory = network_monitor::sample_socket_tables(|name, rows| {
+                tables.entry(name).or_default().sample(name, rows)
+            });
+            let error = inventory.err().map(|e| e.to_string());
+            if error != table_error {
+                netbridge::network_trace::record(
+                    "windows.sample_status",
+                    serde_json::json!({"table":"processes","error":error}),
+                );
+                table_error = error;
+            }
+            let traffic = traffic.snapshot();
+            {
+                let mut log = journal.0.lock().unwrap_or_else(|e| e.into_inner());
+                log.observe(view.label, usb, &traffic.rows);
+                log.rates.observe(
+                    elapsed.as_millis() as u64,
+                    counters.as_deref().unwrap_or_default(),
+                );
+                if lost.as_ref().is_some_and(|(old, _)| old != &id) {
+                    lost = None
+                }
+                if cards.is_ok() && !id.is_empty() {
+                    if card.is_none() {
+                        lost.get_or_insert_with(|| (id.clone(), Instant::now()));
+                    } else if let Some((_, since)) = lost.take() {
+                        log.add(
+                            now(),
+                            "USB / IPv4",
+                            format!(
+                                "IPv4 đã trở lại sau {} giây quan sát.",
+                                since.elapsed().as_secs()
+                            ),
+                        );
+                    }
+                }
+                if traffic.rejected > last_rejected {
+                    log.add(
+                        now(),
+                        "Proxy quá tải",
+                        format!(
+                            "Từ chối thêm {} kết nối · {} đang mở",
+                            traffic.rejected - last_rejected,
+                            traffic.active
+                        ),
+                    );
+                }
+                last_rejected = traffic.rejected;
+            }
+            let same = match (&armed, &target) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                retry = Retry::default();
+                target = armed.clone();
+                let detail = if armed.is_some() {
+                    "Đã bật cho điện thoại đã ghép"
+                } else {
+                    "Đã tắt cho phiên này"
+                };
+                journal.0.lock().unwrap_or_else(|e| e.into_inner()).add(
+                    now(),
+                    "Tự nối lại",
+                    detail.into(),
+                );
+            }
+            let eligible = armed.is_some()
+                && cards.is_ok()
+                && matches!(view.kind.as_str(), "active" | "degraded");
+            let due = eligible && retry.due(elapsed.as_secs(), card.is_some());
+            let mut phase = if armed.is_none() {
+                "Đã tắt"
+            } else if cards.is_err() {
+                "Tạm chờ vì chưa đọc được card"
+            } else if !eligible {
+                "Tạm chờ vì proxy Windows chưa sẵn sàng"
+            } else {
+                retry.phase(elapsed.as_secs(), card.is_some())
+            };
+            if let Some(target) = armed.filter(|_| due) {
+                if let Ok((job, cancel)) = app.begin_job("usb-recovery") {
+                    let attempt = retry.attempt(elapsed.as_secs());
+                    phase = retry.phase(elapsed.as_secs(), false);
+                    netbridge::network_trace::record(
+                        "usb.retry",
+                        serde_json::json!({"job":job,"attempt":attempt,"adapter":target.0}),
+                    );
+                    let journal = journal.clone();
+                    let app = app.clone();
+                    journal.0.lock().unwrap_or_else(|e| e.into_inner()).add(
+                        now(),
+                        "Tự nối lại",
+                        format!("Lần {attempt}/3 · kiểm tra tethering"),
+                    );
+                    std::thread::spawn(move || {
+                        let result = recover(&app, &target, &cancel);
+                        netbridge::network_trace::record(
+                            "usb.retry_result",
+                            serde_json::json!({"job":job,"attempt":attempt,"ok":result.is_ok(),"detail":match &result{Ok(v)|Err(v)=>v}}),
+                        );
+                        let mut message = match &result {
+                            Ok(s) | Err(s) => s.clone(),
+                        };
+                        if attempt == 3 {
+                            message.push_str(" Đã dùng hết 3 lần thử cho đợt mất kết nối này.");
+                        }
+                        journal.0.lock().unwrap_or_else(|e| e.into_inner()).add(
+                            now(),
+                            "Tự nối lại",
+                            message,
+                        );
+                        app.finish(job, result.map(|_| ()));
+                    });
+                } else {
+                    phase = "Chờ tác vụ đang chạy hoặc phiên sẵn sàng";
+                }
+            }
             journal
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .observe(proxy, usb, &rows);
+                .transition("Trạng thái tự nối lại", phase.to_owned());
+            if writable && last_write.is_none_or(|t: Instant| t.elapsed() >= write_interval) {
+                let pending = {
+                    let log = journal.0.lock().unwrap_or_else(|e| e.into_inner());
+                    (written != log.revision).then(|| (log.revision, log.entries.clone()))
+                };
+                if let Some((rev, events)) = pending {
+                    last_write = Some(Instant::now());
+                    let result = serde_json::to_vec(&events)
+                        .map_err(std::io::Error::other)
+                        .and_then(|bytes| netbridge::storage::atomic_write(&path, &bytes));
+                    let mut log = journal.0.lock().unwrap_or_else(|e| e.into_inner());
+                    match result {
+                        Ok(()) => {
+                            written = rev;
+                            log.disk_warning = None;
+                            write_interval = Duration::from_secs(5)
+                        }
+                        Err(e) => {
+                            log.disk_warning = Some(format!("Chưa lưu được nhật ký: {e}"));
+                            write_interval = Duration::from_secs(60)
+                        }
+                    }
+                }
+            }
+            drop(app);
+            std::thread::sleep(Duration::from_secs(2));
         }
-        std::thread::sleep(Duration::from_secs(2));
     });
 }
 fn card_for<'a>(
@@ -200,6 +563,8 @@ pub struct MonitorView {
     #[serde(flatten)]
     snapshot: network_monitor::Snapshot,
     events: Vec<Event>,
+    reports: HashMap<String, Report>,
+    reconnect: bool,
     targets: Vec<String>,
 }
 const DEFAULT_TARGET: &str = "speed.cloudflare.com:443 · Cloudflare";
@@ -219,22 +584,29 @@ pub async fn network_monitor(
     state: State<'_, Arc<AppState>>,
     journal: State<'_, Arc<Journal>>,
 ) -> Result<MonitorView, String> {
-    let (cfg, port, traffic) = {
+    let (cfg, port, traffic, reconnect) = {
         let s = state.session.lock().map_err(|_| "Session lock")?;
-        (s.config(), s.listener_port(), s.traffic.clone())
+        (
+            s.config(),
+            s.listener_port(),
+            s.traffic.clone(),
+            s.reconnect.is_some(),
+        )
     };
-    let mut events: Vec<Event> = journal
-        .0
-        .lock()
-        .map_err(|_| "Journal lock")?
-        .entries
-        .iter()
-        .rev()
-        .cloned()
-        .collect();
-    events.sort_by_key(|e| std::cmp::Reverse(e.time));
+    let (events, reports, disk_warning) = {
+        let log = journal.0.lock().map_err(|_| "Journal lock")?;
+        (
+            log.entries.iter().rev().cloned().collect(),
+            log.rates.reports.clone(),
+            log.disk_warning.clone(),
+        )
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let mut snapshot = network_monitor::snapshot();
+        snapshot.warnings.extend(disk_warning);
+        snapshot
+            .warnings
+            .extend(netbridge::network_trace::warning());
         let cards = adapters::enumerate().unwrap_or_else(|e| {
             snapshot.warnings.push(e.to_string());
             Vec::new()
@@ -255,6 +627,8 @@ pub async fn network_monitor(
         MonitorView {
             snapshot,
             events,
+            reports,
+            reconnect,
             targets,
         }
     })
@@ -512,6 +886,27 @@ mod tests {
         assert_eq!(log.entries.len(), 3);
         log.observe("off".into(), "USB 1".into(), &rows);
         assert_eq!(log.entries.len(), 4);
+    }
+    #[test]
+    fn persisted_history_retains_latest_and_orders_backfilled_driver_resets() {
+        let mut log = Log::default();
+        for t in 1..=205 {
+            log.add(t, "USB", t.to_string());
+        }
+        log.add(1, "NDIS", "old".into());
+        log.add(180, "NDIS", "recent".into());
+        let path = std::env::temp_dir().join(format!(
+            "netbridge-journal-{}.json",
+            netbridge::storage::stamp()
+        ));
+        netbridge::storage::atomic_write(&path, &serde_json::to_vec(&log.entries).unwrap())
+            .unwrap();
+        let saved = read_history(&path).unwrap();
+        assert_eq!(saved.len(), 200);
+        assert_eq!(saved.back().unwrap().time, 205);
+        assert!(saved.iter().any(|e| e.detail == "recent"));
+        assert!(!saved.iter().any(|e| e.detail == "old"));
+        assert!(saved.iter().map(|e| e.time).is_sorted());
     }
     #[test]
     #[ignore = "requires local USB profile and an explicit diagnostic request"]
