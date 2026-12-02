@@ -1,6 +1,6 @@
 <section class="panel">
  <div class="panel-heading"><div><h2>Lưu lượng theo card</h2><p>{{paused()?'Đã tạm dừng':'Lấy mẫu mỗi 2 giây'}} @if(updated()){ · Mẫu gần nhất {{updated()}}}</p></div>
- <button class="button secondary" (click)="togglePause()">{{paused()?'Tiếp tục':'Tạm dừng'}}</button></div>
+ <div class="monitor-actions"><button class="button primary" [disabled]="reviewing()" (click)="reviewIncident(true)">Vừa mất kết nối</button><button class="button secondary" (click)="togglePause()">{{paused()?'Tiếp tục':'Tạm dừng'}}</button></div></div>
  @if(error()){<p class="monitor-message field-error" role="alert">{{error()}}</p>}
  @for(warning of snapshot()?.warnings;track warning){<p class="monitor-message field-error" role="alert">{{warning}}</p>}
  @if(options().length){<div class="monitor-tools"><div><label for="monitor-adapter">Card đang theo dõi</label><nb-select inputId="monitor-adapter" label="Card đang theo dõi" [options]="options()" [ngModel]="adapterId()" (ngModelChange)="adapterId.set($event)"/></div></div>}
@@ -31,6 +31,15 @@
  @if(copyStatus() && copyingReport()){<p class="monitor-message" role="status">{{copyStatus()}}</p>}
 </section>
 <section class="panel">
+ <div class="panel-heading"><div><h2>Độ ổn định theo card</h2><p>Chỉ tính khoảng NetBridge quan sát liên tục. Thời gian TCP tính từ lúc có lại IPv4 đến lần kiểm tra thành công đầu tiên.</p></div>
+ <div class="monitor-actions"><button class="button secondary" [attr.aria-pressed]="days()===1" (click)="loadStability(1)">24 giờ</button><button class="button secondary" [attr.aria-pressed]="days()===7" (click)="loadStability(7)">7 ngày</button></div></div>
+ @if(stabilityError()){<p class="monitor-message field-error" role="alert">{{stabilityError()}}</p>}
+ @if(stability();as s){
+ @if(s.warning){<p class="monitor-message field-error" role="alert">{{s.warning}}</p>}
+ <div class="monitor-table stability-report"><table><thead><tr><th>Card mạng</th><th>Đã quan sát</th><th>Lần mất IPv4</th><th>Gián đoạn dài nhất</th><th>Gần nhất từ IPv4 đến TCP</th></tr></thead>
+ <tbody>@for(row of s.rows;track row.id){<tr><td>{{row.name}}</td><td>{{duration(row.observedSecs*1000)}}</td><td>{{row.losses}}</td><td>{{duration(row.longestSecs*1000)}}</td><td>{{row.tcpSecs===null?'Chưa ghi nhận':row.tcpSecs+' giây'}} @if(row.tcpTarget){<small>{{row.tcpTarget}}</small>}</td></tr>}@empty{<tr><td colspan="5">Chưa có mẫu trong khoảng đã chọn.</td></tr>}</tbody></table></div>}
+</section>
+<section class="panel">
  <div class="panel-heading"><div><h2>Sức khỏe đường USB</h2><p>Kiểm tra điện thoại, IPv4, gateway và TCP qua card USB trong profile.@if(checked()){ Lần kiểm tra {{checked()}}.}</p></div></div>
  <div class="monitor-tools">
   @if(healthOptions().length){<label for="health-target">Đích kiểm tra</label><nb-select inputId="health-target" label="Đích kiểm tra USB" [options]="healthOptions()" [ngModel]="healthTarget()" (ngModelChange)="setHealthTarget($event)" [disabled]="checking()"/>}
@@ -55,18 +64,24 @@
  @if(!rows().length){<p class="monitor-message muted">{{snapshot()?'Không có dòng phù hợp.':'Đang đọc bảng TCP…'}}</p>}
  @if(rows().length>limit()){<button class="button secondary monitor-more" (click)="limit.set(limit()+50)">Xem thêm 50 dòng</button>}
 </section>
-<section class="panel">
+<section class="panel" id="incident-panel">
  <div class="panel-heading"><div><h2>Dòng thời gian sự cố</h2><p>Lưu trên máy · 200 sự kiện gần nhất · Có thể chứa tên miền và IP</p></div>
  <div class="monitor-actions"><button class="button secondary" (click)="openTraceFolder()">Mở thư mục trace</button>
  <button class="button secondary" [disabled]="!snapshot()?.events?.length" (click)="copy(false)">Sao chép nhật ký</button></div></div>
  @if(folderStatus()){<p class="monitor-message" role="status">{{folderStatus()}}</p>}
  @if(copyStatus() && !copyingReport()){<p class="monitor-message" role="status">{{copyStatus()}}</p>}
- <div class="monitor-tools"><label for="incident-time">Giờ sự cố (±5 phút)</label><input id="incident-time" type="datetime-local" [disabled]="reviewing()" [ngModel]="incidentTime()" (ngModelChange)="incidentTime.set($event);review.set(null);reviewError.set('')">
+ <div class="monitor-tools"><label for="incident-time">Giờ sự cố (±5 phút)</label><input id="incident-time" type="datetime-local" step="1" [disabled]="reviewing()" [ngModel]="incidentTime()" (ngModelChange)="incidentTime.set($event);marked.set(null);review.set(null);reviewError.set('')">
  <nb-select label="Ứng dụng gặp sự cố" [options]="incidentOptions" [disabled]="reviewing()" [ngModel]="incidentApp()" (ngModelChange)="incidentApp.set($event);review.set(null);reviewError.set('')"/>
  <button class="button secondary" [disabled]="reviewing()||!incidentTime()" (click)="reviewIncident()">{{reviewing()?'Đang đọc trace…':'Xem sự cố'}}</button></div>
+ @if(marked();as time){<p class="monitor-message" role="status">Đã đánh dấu lúc {{time | date:'HH:mm:ss.SSS'}}.</p>}
  @if(reviewError()){<p class="monitor-message field-error" role="alert">{{reviewError()}}</p>}
- @if(review();as history){<div class="incident-results"><p class="monitor-message">{{history.rows.length}} sự kiện · Giờ trên máy. @if(history.omitted){Còn {{history.omitted}} sự kiện cũ hơn.} @if(history.skipped){Bỏ qua {{history.skipped}} dòng trace chưa đọc được.}</p>
- <ol class="monitor-events">@for(r of history.rows;track $index){<li><time>{{r.time | date:'HH:mm:ss.SSS'}}</time><strong>{{r.kind}}</strong><span>{{r.detail}}</span></li>}@empty{<li>Chưa có sự kiện phù hợp trong trace còn lưu.</li>}</ol></div>}
+ @if(review();as history){<div class="incident-results">
+ <div class="incident-highlights"><h3>Diễn biến quanh sự cố</h3><ol class="monitor-events">@for(r of history.highlights;track $index){<li><time>{{r.time | date:'HH:mm:ss.SSS'}}</time><strong>{{r.kind}}</strong><span>{{r.detail}}</span></li>}@empty{<li>Chưa có mốc mạng hoặc USB trong khoảng này.</li>}</ol>
+ @if(history.highlightsOmitted){<p class="monitor-message">{{history.highlightsOmitted}} mốc khác ngoài danh sách ưu tiên.</p>}</div>
+ <details [open]="history.highlights.length===0"><summary>Chi tiết socket và trace · {{history.rows.length}} sự kiện</summary>
+ <ol class="monitor-events">@for(r of history.rows;track $index){<li><time>{{r.time | date:'HH:mm:ss.SSS'}}</time><strong>{{r.kind}}</strong><span>{{r.detail}}</span></li>}@empty{<li>Chưa có sự kiện chi tiết phù hợp.</li>}</ol>
+ @if(history.omitted){<p class="monitor-message">Còn {{history.omitted}} sự kiện chi tiết cũ hơn.</p>}</details>
+ @if(history.skipped){<p class="monitor-message">Bỏ qua {{history.skipped}} dòng trace chưa đọc được.</p>}</div>}
  <ol class="monitor-events">@for(event of (snapshot()?.events??[]).slice(0,showAllEvents()?200:10);track $index){<li><time>{{event.time*1000 | date:'dd/MM HH:mm:ss'}}</time><strong>{{event.kind}}</strong><span>{{event.detail}}</span></li>}
  @empty{<li>Chưa có sự kiện.</li>}</ol>
  @if((snapshot()?.events?.length??0)>10){<button class="button secondary monitor-more" (click)="showAllEvents.set(!showAllEvents())">{{showAllEvents()?'Thu gọn':'Xem toàn bộ'}}</button>}

@@ -5,6 +5,7 @@ import {CdkDrag,CdkDragDrop,CdkDragHandle,CdkDropList,moveItemInArray} from '@an
 import {CdkScrollable} from '@angular/cdk/scrolling';
 import {NetworkMonitor} from './network-monitor';
 import {Gateway} from './gateway';
+import {probeTarget} from './probe-target';
 import {ruleEffects} from './rule-effects';
 import {Icon} from './icon';
 import {Select,SelectOption} from './select';
@@ -130,20 +131,22 @@ export class App implements OnInit,OnDestroy{
   if(this.analysisKey!==key){this.analysisKey=key;this.ruleInfo=ruleEffects(this.draft.rules,saved);}
  }
  private invalidateProbe(){
-  this.probeRequest++;this.probeResult=null;this.savedProbe=null;this.websiteSteps=[];this.websitePending=false;
+  this.probeRequest++;this.probeResult=null;this.savedProbe=null;this.websiteSteps=[];this.websitePending=false;this.probeError='';
  }
  setProbeHost(value:string){this.probeHost=value;this.invalidateProbe();}
  savedProbe:{route:Route;ruleIndex:number|null}|null=null;
  websiteSteps:{label:string;status:string;detail:string}[]=[];
+ probeError='';
  websitePending=false;
  async checkWebsite(){
   if(this.websitePending)return;
   this.invalidateProbe();const ticket=this.probeRequest;
   this.websitePending=true;this.error.set('');
   try{
-   const data=await this.api.invoke<typeof this.websiteSteps>('website_check',{host:this.probeHost});
+   const target=probeTarget(this.probeHost);
+   const data=await this.api.invoke<typeof this.websiteSteps>('website_check',target);
    if(ticket===this.probeRequest)this.websiteSteps=data;
-  }catch(e){if(ticket===this.probeRequest)this.error.set(this.message(e));}
+  }catch(e){if(ticket===this.probeRequest)this.probeError=this.message(e);}
   finally{if(ticket===this.probeRequest)this.websitePending=false;}
  }
  probeHost='';probeResult:{route:Route;ruleIndex:number|null}|null=null;speedAdapter='all';
@@ -305,11 +308,12 @@ export class App implements OnInit,OnDestroy{
   this.error.set('');
   this.invalidateProbe();const request=this.probeRequest;
   try{
-   const test=(config:Config)=>this.api.invoke<{route:Route;ruleIndex:number|null}>('try_rule',{config:structuredClone(config),host:this.probeHost});
+   const {host}=probeTarget(this.probeHost);
+   const test=(config:Config)=>this.api.invoke<{route:Route;ruleIndex:number|null}>('try_rule',{config:structuredClone(config),host});
    const [draft,saved]=await Promise.all([test(this.draft),test(this.state()!.config)]);
    if(request===this.probeRequest){this.probeResult=draft;this.savedProbe=saved;}
 
-  }catch(e){if(request===this.probeRequest){this.probeResult=null;this.error.set(this.message(e));}}
+  }catch(e){if(request===this.probeRequest){this.probeResult=null;this.probeError=this.message(e);}}
  }
  async measure(){await this.operation('measure_network',{adapterId:this.speedAdapter});}
  async cancel(){await this.operation('cancel_job',{jobId:this.state()?.job.id});}

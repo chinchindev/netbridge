@@ -121,3 +121,5 @@ nb-select{display:inline-block;min-width:0;max-width:100%}
 .probe-panel .inline-form,.probe-result{flex-wrap:wrap}.website-check{margin-top:12px}
 
 .incident-results{max-height:420px;overflow:auto;border-block:1px solid var(--line)}
+
+.incident-highlights h3,.incident-results summary{margin:14px 22px;font-size:14px}.incident-results summary{cursor:pointer}.monitor-actions button[aria-pressed=true]{box-shadow:inset 0 0 0 2px var(--accent,#3566a8)}

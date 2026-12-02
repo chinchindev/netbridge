@@ -20,6 +20,7 @@ export class Gateway {
  };
  private timer:ReturnType<typeof setTimeout>|undefined;
  private demoReconnect=false;
+ private markedTime:number|null=null;
  private appUpdate:AppUpdate={status:'',version:null,notes:null,downloaded:0,total:null,error:null};
  constructor(){if(!this.native){const scenario=new URLSearchParams(location.search).get('scenario');if(scenario==='multiple-usb'||scenario==='paired-usb')this.demo.adapters.push({...this.demo.adapters[1],id:'demo-second',name:'Ethernet 4',ip:'203.0.113.10'});if(scenario==='external-config'||scenario==='config-error-external-fix')this.demo.configChanged=true;if(scenario==='empty-settings'){this.demo.config.rules=[];this.demo.config.check_targets=[];}if(scenario?.startsWith('config-error')){this.demo.configError='Cấu hình JSON không hợp lệ.';this.demo.recoveryAvailable=scenario==='config-error';this.demo.configRevision='broken';}}}
  async invoke<T>(command:string,args:Record<string,unknown>={}):Promise<T>{
@@ -36,8 +37,14 @@ export class Gateway {
       {pid:121,app:'ms-teams.exe',process:'msedgewebview2.exe',path:'NetBridge → USB · Ethernet 3',evidence:'Tunnel #3 · example.test:443 · quy tắc #1 · IP nguồn 198.51.100.10',local:'127.0.0.1:52100',remote:'127.0.0.1:17890',state:'ESTABLISHED'},
       {pid:420,app:'netbridge.exe',path:'',evidence:'',process:'netbridge.exe',local:'127.0.0.1:17890',remote:null,state:'LISTEN'}],warnings:[]} as T;
    }
-   case 'website_check':return [{label:'Quy tắc đã lưu',status:'ok',detail:'Mô phỏng · '+args['host']+':443'},{label:'DNS',status:'ok',detail:'198.51.100.12'},{label:'TCP',status:'ok',detail:'Ethernet · nguồn 192.0.2.10'},{label:'TLS',status:'ok',detail:'Chứng chỉ mô phỏng'}] as T;
-   case 'incident_review':return {rows:[{time:Date.now(),kind:'windows.state',detail:'ms-teams.exe · ESTABLISHED → CLOSE_WAIT'}],omitted:0,skipped:0} as T;
+   case 'website_check':{
+    const steps=[{label:'Quy tắc đã lưu',status:'ok',detail:'Mô phỏng · '+args['host']+':'+(args['port']??443)},{label:'DNS',status:'ok',detail:'198.51.100.12'},{label:'TCP',status:'ok',detail:'Ethernet · nguồn 192.0.2.10'}];
+    if(args['tls']!==false)steps.push({label:'TLS',status:'ok',detail:'Chứng chỉ mô phỏng'});
+    return steps as T;
+   }
+   case 'stability_report':return {rows:d.adapters.map(a=>({id:a.id,name:a.name,losses:0,longestSecs:0,observedSecs:Math.floor(performance.now()/1000),tcpSecs:null,tcpTarget:null})),warning:null} as T;
+   case 'mark_incident':this.markedTime=Number(args['time']);return undefined as T;
+   case 'incident_review':return {highlights:this.markedTime!==null&&Math.abs(Number(args['center'])-this.markedTime)<=300000?[{time:this.markedTime,kind:'Đánh dấu mất kết nối',detail:'Người dùng ghi nhận sự cố'}]:[],highlightsOmitted:0,rows:[{time:Date.now(),kind:'windows.state',detail:'ms-teams.exe · ESTABLISHED → CLOSE_WAIT'}],omitted:0,skipped:0} as T;
    case 'usb_health':return [{label:'Điện thoại',status:'ok',detail:'Thiết bị mô phỏng'},{label:'IPv4',status:'ok',detail:'Ethernet 3 · 198.51.100.10'},{label:'Gateway',status:'ok',detail:'198.51.100.1 · 1 ms'},{label:'Đích qua USB',status:'ok',detail:'example.test:443 · TCP thành công'}] as T;
    case 'get_snapshot':return clone(d) as T;
    case 'recover_config':if(args['expectedRevision']!==d.configRevision||!d.recoveryAvailable)throw new Error('Chưa thể phục hồi cấu hình.');d.configError=null;d.recoveryAvailable=false;d.configRevision='recovered';break;

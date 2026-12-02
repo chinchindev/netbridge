@@ -67,6 +67,8 @@ fn main() {
             monitor::usb_health,
             monitor::website_check,
             monitor::incident::incident_review,
+            monitor::incident::mark_incident,
+            monitor::stability_report,
             monitor::set_usb_reconnect,
             commands::valid_rule,
             commands::try_rule,
@@ -177,6 +179,7 @@ fn main() {
         .expect("Could not start NetBridge");
     app.run(move |app, event| {
         if matches!(event,tauri::RunEvent::Exit) {
+            app.state::<Arc<monitor::Journal>>().save_availability();
             netbridge::network_trace::record("app.exit",serde_json::json!({}));
             let _=netbridge::network_trace::flush();
         }

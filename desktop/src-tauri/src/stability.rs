@@ -66,14 +66,25 @@ pub struct Retry {
     healthy: Option<u64>,
     attempts: usize,
     next: u64,
+    authorized: Option<bool>,
 }
 impl Retry {
+    pub fn presence(&mut self, present: bool) -> bool {
+        let returned = self.authorized == Some(false) && present;
+        if returned {
+            self.attempts = 0;
+            self.next = 0;
+        }
+        self.authorized = Some(present);
+        returned
+    }
     pub fn due(&mut self, seconds: u64, online: bool) -> bool {
         if online {
             self.missing = None;
             if seconds.saturating_sub(*self.healthy.get_or_insert(seconds)) >= 15 {
                 self.attempts = 0;
                 self.next = 0;
+                self.authorized = None;
             }
             return false;
         }
@@ -90,7 +101,7 @@ impl Retry {
                 "Đang theo dõi IPv4"
             }
         } else if self.attempts >= 3 {
-            "Đã hết 3 lần thử, chờ IPv4 phục hồi"
+            "Đã hết 3 lần thử, chờ IPv4 hoặc điện thoại đã ghép quay lại"
         } else if self
             .missing
             .is_some_and(|at| seconds.saturating_sub(at) < 8)
@@ -123,6 +134,24 @@ mod tests {
             received: rx.to_string(),
             sent: tx.to_string(),
         }
+    }
+    #[test]
+    fn only_observed_return_resets_exhausted_budget() {
+        let mut retry = Retry::default();
+        retry.presence(true);
+        retry.due(0, false);
+        for sec in [8, 38, 128] {
+            assert!(retry.due(sec, false));
+            retry.attempt(sec);
+        }
+        assert!(!retry.presence(true));
+        assert!(!retry.due(600, false));
+        assert!(!retry.presence(false));
+        assert!(retry.presence(true));
+        assert!(retry.due(601, false));
+        retry.attempt(601);
+        assert!(!retry.presence(true));
+        assert!(!retry.due(605, false));
     }
     #[test]
     fn throughput_excludes_resets_sleep_and_missing_samples() {

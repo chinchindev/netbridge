@@ -13,6 +13,8 @@ fn main() {
             "usb_health",
             "website_check",
             "incident_review",
+            "mark_incident",
+            "stability_report",
             "valid_rule",
             "try_rule",
             "get_devices",

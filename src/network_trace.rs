@@ -28,6 +28,7 @@ struct Status {
 }
 enum Message {
     Line(u64, &'static str, serde_json::Value),
+    Marker(u64, SyncSender<io::Result<()>>),
     Flush(SyncSender<io::Result<()>>),
 }
 fn millis() -> u64 {
@@ -67,6 +68,11 @@ pub fn start(directory: PathBuf) -> io::Result<()> {
                         write(&mut files,millis(),"trace.gap",serde_json::json!({"missed":pending-reported})).map(|_|reported=pending)
                     }else{Ok(())};
                     gap.and_then(|_|write(&mut files,time,event,data))
+                }
+                Message::Marker(time,done)=>{
+                    let result=write(&mut files,time,"incident.mark",serde_json::json!({})).and_then(|_|files.sync());
+                    if result.is_err(){files.file=None;}
+                    let _=done.send(result);continue
                 }
                 Message::Flush(done)=>{
                     let result=if pending>reported{
@@ -117,10 +123,22 @@ pub fn warning() -> Option<String> {
         )),
     }
 }
+pub fn mark_incident(time: u64) -> io::Result<()> {
+    let sink = SINK
+        .get()
+        .ok_or_else(|| io::Error::other("Trace chưa sẵn sàng"))?;
+    acknowledged(sink, |done| Message::Marker(time, done))
+}
 pub fn flush() -> io::Result<()> {
     let Some(s) = SINK.get() else { return Ok(()) };
+    acknowledged(s, Message::Flush)
+}
+fn acknowledged(
+    s: &Sink,
+    message: impl FnOnce(SyncSender<io::Result<()>>) -> Message,
+) -> io::Result<()> {
     let (done, rx) = mpsc::sync_channel(1);
-    let mut msg = Message::Flush(done);
+    let mut msg = message(done);
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         match s.tx.try_send(msg) {

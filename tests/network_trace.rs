@@ -58,6 +58,12 @@ fn short_http_tunnel_records_the_lifecycle_without_the_request_contents() {
     active.read_exact(&mut header).unwrap();
     assert_eq!(&header, b"HTTP/1.1 200 Connection Established\r\n\r\n");
     server.stop();
+    network_trace::mark_incident(1_800_000_001_123).unwrap();
+    let marked = fs::read_to_string(dir.join("current.jsonl")).unwrap();
+    assert!(marked.lines().any(|line| {
+        let v: Value = serde_json::from_str(line).unwrap();
+        v["event"] == "incident.mark" && v["time_ms"] == 1_800_000_001_123_u64
+    }));
     network_trace::flush().unwrap();
     let text = fs::read_to_string(dir.join("current.jsonl")).unwrap();
     assert!(!text.contains("PRIVATE-"));

@@ -7,7 +7,13 @@ import {Select} from './select';
 interface Counters {id:string;name:string;received:string;sent:string}
 interface Endpoint {pid:number;process:string;local:string;remote:string|null;state:string;app:string;path:string;evidence:string}
 interface Report {name:string;received:number;sent:number;millis:number;peakDown:number;peakUp:number}
-interface IncidentReview {rows:{time:number;kind:string;detail:string}[];omitted:number;skipped:number}
+interface TraceItem {time:number;kind:string;detail:string}
+interface IncidentReview {rows:TraceItem[];highlights:TraceItem[];highlightsOmitted:number;omitted:number;skipped:number}
+interface StabilityRow {id:string;name:string;losses:number;observedSecs:number;longestSecs:number;tcpSecs:number|null;tcpTarget:string|null}
+interface StabilityReport {rows:StabilityRow[];warning:string|null}
+function localInput(time:number){
+ const d=new Date(time);return new Date(time-d.getTimezoneOffset()*60000).toISOString().slice(0,19);
+}
 interface Snapshot {usb_verification?:string;reports:Record<string,Report>;reconnect:boolean;interfaces:Counters[];endpoints:Endpoint[];warnings:string[];events:Incident[];targets:string[]}
 interface Incident {time:number;kind:string;detail:string}
 interface HealthStep {label:string;status:'ok'|'fail'|'unknown';detail:string}
@@ -21,18 +27,39 @@ export class NetworkMonitor implements OnInit,OnDestroy {
  readonly histories=signal(new Map<string,History>());
  readonly adapterId=signal('');
  readonly filter=signal('');
- private readonly openedAt=new Date();
- readonly incidentTime=signal(new Date(this.openedAt.getTime()-this.openedAt.getTimezoneOffset()*60000).toISOString().slice(0,16));
+ readonly incidentTime=signal(localInput(Date.now()));
+ readonly days=signal(1);
+ readonly stability=signal<StabilityReport|null>(null);
+ readonly stabilityError=signal('');
+ private reportRequest=0;
+ private reportTimer:ReturnType<typeof setInterval>|undefined;
+ async loadStability(days=this.days()){
+  if(this.days()!==days){this.days.set(days);this.stability.set(null);}
+  const ticket=++this.reportRequest;
+  try{
+   const report=await this.api.invoke<StabilityReport>('stability_report',{days});
+   if(!this.disposed&&ticket===this.reportRequest){this.stability.set(report);this.stabilityError.set('');}
+  }catch(e){if(!this.disposed&&ticket===this.reportRequest)this.stabilityError.set(String(e));}
+ }
  readonly incidentApp=signal('teams');
  readonly incidentOptions=[{label:'Teams',value:'teams'},{label:'Tất cả ứng dụng',value:'all'}];
  readonly reviewing=signal(false);
  readonly review=signal<IncidentReview|null>(null);
  readonly reviewError=signal('');
- async reviewIncident(){
-  const center=new Date(this.incidentTime()).getTime();
+ readonly marked=signal<number|null>(null);
+ async reviewIncident(mark=false){
+  const center=mark?Date.now():new Date(this.incidentTime()).getTime();
   if(this.reviewing()||!Number.isFinite(center)||center<0)return;
   this.reviewing.set(true);this.reviewError.set('');this.review.set(null);
-  try{this.review.set(await this.api.invoke<IncidentReview>('incident_review',{center,teamsOnly:this.incidentApp()==='teams'}));}
+  try{
+   if(mark){
+    document.getElementById('incident-panel')?.scrollIntoView({block:'start'});
+    this.incidentTime.set(localInput(center));this.marked.set(null);
+    await this.api.invoke('mark_incident',{time:center});
+    this.marked.set(center);
+   }
+   this.review.set(await this.api.invoke<IncidentReview>('incident_review',{center,teamsOnly:this.incidentApp()==='teams'}));
+  }
   catch(e){this.reviewError.set(String(e));}
   finally{this.reviewing.set(false);}
  }
@@ -129,8 +156,8 @@ export class NetworkMonitor implements OnInit,OnDestroy {
  private disposed=false;
  private timer:ReturnType<typeof setInterval>|undefined;
  private generation=0;
- ngOnInit(){void this.sample();this.timer=setInterval(()=>void this.sample(),2000);}
- ngOnDestroy(){this.disposed=true;clearInterval(this.timer);}
+ ngOnInit(){void this.loadStability();this.reportTimer=setInterval(()=>void this.loadStability(),60000);void this.sample();this.timer=setInterval(()=>void this.sample(),2000);}
+ ngOnDestroy(){this.disposed=true;clearInterval(this.reportTimer);clearInterval(this.timer);}
  togglePause(){
   this.generation++;this.paused.update(value=>!value);
   if(!this.paused()){this.histories.set(new Map());void this.sample();}

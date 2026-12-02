@@ -26,6 +26,9 @@ pub struct Item {
 }
 #[derive(Serialize)]
 pub struct Review {
+    highlights: Vec<Item>,
+    #[serde(rename = "highlightsOmitted")]
+    highlights_omitted: usize,
     rows: Vec<Item>,
     omitted: usize,
     skipped: usize,
@@ -140,12 +143,37 @@ fn display(r: &Record) -> String {
     }
     parts.join(" · ")
 }
+fn highlight(r: &Record) -> Option<(&str, String)> {
+    let d = &r.data;
+    match r.event.as_str() {
+        "incident.mark" => Some(("Đánh dấu mất kết nối", "Người dùng ghi nhận sự cố".into())),
+        "monitor.event"
+            if matches!(
+                field(d, "kind"),
+                "NDIS 10400"
+                    | "USB / IPv4"
+                    | "Xác minh đường USB"
+                    | "Trạng thái tự nối lại"
+                    | "Proxy Windows"
+                    | "ADB / USB"
+            ) =>
+        {
+            Some((field(d, "kind"), field(d, "detail").into()))
+        }
+        "usb.retry" => Some(("Thử nối lại", format!("Lần {}", d["attempt"]))),
+        "usb.retry_result" => Some(("Kết quả nối lại", field(d, "detail").into())),
+        "routing.stop_requested" => Some(("Yêu cầu dừng phân luồng", field(d, "origin").into())),
+        "trace.gap" => Some(("Thiếu dữ liệu trace", format!("{} sự kiện", d["missed"]))),
+        _ => None,
+    }
+}
 fn read_review(dir: &Path, center: u64, teams_only: bool) -> io::Result<Review> {
     let start = center.saturating_sub(300_000);
     let end = center.saturating_add(300_000);
     let mut skipped = 0;
     let mut connections = Connections::default();
     let mut candidates = Vec::new();
+    let mut highlights = Vec::new();
     let mut last_seq = HashMap::<String, u64>::new();
     for file in [
         "previous-3.jsonl",
@@ -181,6 +209,17 @@ fn read_review(dir: &Path, center: u64, teams_only: bool) -> io::Result<Review> 
                 r.time_ms
             };
             if !(start..=end).contains(&t) {
+                continue;
+            }
+            if let Some((kind, detail)) = highlight(&r) {
+                highlights.push((
+                    r.event != "incident.mark",
+                    Item {
+                        time: t,
+                        kind: kind.into(),
+                        detail,
+                    },
+                ));
                 continue;
             }
             let related = if r.event.starts_with("proxy.") {
@@ -219,11 +258,30 @@ fn read_review(dir: &Path, center: u64, teams_only: bool) -> io::Result<Review> 
     rows.sort_by_key(|r| std::cmp::Reverse(r.time));
     let omitted = rows.len().saturating_sub(300);
     rows.truncate(300);
+    highlights.sort_by_key(|(other, item)| (*other, item.time.abs_diff(center)));
+    let highlights_omitted = highlights.len().saturating_sub(120);
+    highlights.truncate(120);
+    let mut highlights: Vec<_> = highlights.into_iter().map(|(_, i)| i).collect();
+    highlights.sort_by_key(|i| i.time);
     Ok(Review {
+        highlights,
+        highlights_omitted,
         rows,
         omitted,
         skipped,
     })
+}
+#[tauri::command]
+pub async fn mark_incident(state: State<'_, Arc<AppState>>, time: u64) -> Result<(), String> {
+    state
+        .session
+        .lock()
+        .map_err(|_| "Session lock")?
+        .ensure_live()?;
+    tauri::async_runtime::spawn_blocking(move || netbridge::network_trace::mark_incident(time))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 #[tauri::command]
 pub async fn incident_review(
@@ -251,6 +309,42 @@ pub async fn incident_review(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn highlights_survive_a_busy_socket_window() {
+        let dir = std::env::temp_dir().join(netbridge::storage::stamp());
+        std::fs::create_dir(&dir).unwrap();
+        let mut lines = String::new();
+        let mut line = |seq: u64, kind: &str, data: Value| {
+            lines.push_str(&serde_json::json!({"run":"one","seq":seq,"time_ms":1000000+seq,"event":kind,"data":data}).to_string());
+            lines.push('\n');
+        };
+        line(1, "incident.mark", serde_json::json!({}));
+        line(
+            2,
+            "monitor.event",
+            serde_json::json!({"kind":"NDIS 10400","time":980,"detail":"reset"}),
+        );
+        for seq in 3..503 {
+            line(
+                seq,
+                "windows.observed",
+                serde_json::json!({"app":"other","state":"TIME_WAIT"}),
+            );
+        }
+        std::fs::write(dir.join("current.jsonl"), lines).unwrap();
+        let all = read_review(&dir, 1000001, false).unwrap();
+        assert_eq!((all.rows.len(), all.omitted), (300, 200));
+        assert_eq!(
+            all.highlights
+                .iter()
+                .map(|i| i.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["NDIS 10400", "Đánh dấu mất kết nối"]
+        );
+        let teams = read_review(&dir, 1000001, true).unwrap();
+        assert!(teams.rows.is_empty());
+        assert_eq!(teams.highlights.len(), 2);
+    }
     #[test]
     fn replays_rotated_teams_tunnel_but_excludes_reused_port_and_other_runs() {
         let dir = std::env::temp_dir().join(netbridge::storage::stamp());
