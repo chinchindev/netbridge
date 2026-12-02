@@ -6,6 +6,7 @@ export class Icon{
  pulse:['M2 12h5l3-8 4 16 3-8h5'],
  grid:['M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'],
  network:['M4 16h5v5H4zM15 16h5v5h-5zM9 3h6v5H9zM12 8v4M6.5 16v-4h11v4'],
+ grip:['M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01'],
  rules:['M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01'],
  gauge:['M3.5 19a10 10 0 1 1 17 0M12 13l5-5M6 19h12'],
  settings:['M9 4l1-2h4l1 2 2 1 2-.2 2 3-1 2v3l1 2-2 3-2-.2-2 1-1 2h-4l-1-2-2-1-2 .2-2-3 1-2v-3l-1-2 2-3 2 .2z','M15 11a3 3 0 1 1-6 0 3 3 0 0 1 6 0'],

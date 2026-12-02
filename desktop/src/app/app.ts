@@ -1,13 +1,15 @@
 import {Component,computed,inject,signal,OnInit,OnDestroy,HostListener} from '@angular/core';
 import {CommonModule} from '@angular/common';
 import {FormsModule} from '@angular/forms';
+import {CdkDrag,CdkDragDrop,CdkDragHandle,CdkDropList,moveItemInArray} from '@angular/cdk/drag-drop';
+import {CdkScrollable} from '@angular/cdk/scrolling';
 import {NetworkMonitor} from './network-monitor';
 import {Gateway} from './gateway';
 import {Icon} from './icon';
 import {Select,SelectOption} from './select';
 import {remapBackup,restoreAdapterOptions,restoreWarnings} from './restore-mapping';
-import {DiagnosticDetails,Adapter,AppUpdate,Config,Device,ImportPreview,Page,Route,Snapshot,Unit,convert} from './model';
-@Component({selector:'app-root',standalone:true,imports:[CommonModule,FormsModule,Icon,Select,NetworkMonitor],templateUrl:'./app.html'})
+import {DiagnosticDetails,Adapter,AppUpdate,Config,Device,ImportPreview,Page,Route,Rule,Snapshot,Unit,convert} from './model';
+@Component({selector:'app-root',standalone:true,imports:[CommonModule,FormsModule,Icon,Select,NetworkMonitor,CdkDrag,CdkDragHandle,CdkDropList,CdkScrollable],templateUrl:'./app.html'})
 export class App implements OnInit,OnDestroy{
  readonly api=inject(Gateway);
  readonly state=signal<Snapshot|null>(null);
@@ -259,8 +261,30 @@ export class App implements OnInit,OnDestroy{
   this.rulePattern='';this.ruleEdit=-1;this.ruleError='';this.changed();
  }
  removeRule(index:number){this.draft.rules.splice(index,1);this.ruleEdit=-1;this.rulePattern='';this.changed();}
- moveRule(index:number,direction:number){const target=index+direction;if(target<0||target>=this.draft.rules.length)return;[this.draft.rules[index],this.draft.rules[target]]=[this.draft.rules[target],this.draft.rules[index]];this.ruleEdit=-1;this.rulePattern='';this.changed();}
- async probe(){this.error.set('');try{this.probeResult=await this.api.invoke('try_rule',{config:structuredClone(this.draft),host:this.probeHost});}catch(e){this.probeResult=null;this.error.set(this.message(e));}}
+ dropRule(event:CdkDragDrop<Rule[],Rule[],string>){
+  if(event.isPointerOverContainer && this.draft.rules[event.previousIndex]?.pattern===event.item.data){
+   this.reorderRule(event.previousIndex,event.currentIndex);
+  }
+ }
+ reorderRule(from:number,to:number){
+  const rules=this.draft.rules;
+  if(from===to||!rules[from]||!rules[to])return;
+  const editing=rules[this.ruleEdit];
+  moveItemInArray(rules,from,to);
+  if(editing)this.ruleEdit=rules.indexOf(editing);
+  this.probeRequest++;
+  this.probeResult=null;
+  this.changed();
+ }
+ private probeRequest=0;
+ async probe(){
+  this.error.set('');
+  const request=++this.probeRequest;
+  try{
+   const result=await this.api.invoke<{route:Route;ruleIndex:number|null}>('try_rule',{config:structuredClone(this.draft),host:this.probeHost});
+   if(request===this.probeRequest)this.probeResult=result;
+  }catch(e){if(request===this.probeRequest){this.probeResult=null;this.error.set(this.message(e));}}
+ }
  async measure(){await this.operation('measure_network',{adapterId:this.speedAdapter});}
  async cancel(){await this.operation('cancel_job',{jobId:this.state()?.job.id});}
  async changeUnit(unit:Unit){this.unit.set(unit);if(this.state()?.mode==='preview')return;try{await this.api.invoke('set_unit',{unit});}catch(e){this.error.set(this.message(e));}}

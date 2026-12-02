@@ -1,6 +1,6 @@
 {
   "name": "netbridge-desktop",
-  "version": "0.12.1",
+  "version": "0.12.2",
   "private": true,
   "scripts": {
     "start": "ng serve --host 127.0.0.1 --port 1420",
@@ -10,6 +10,7 @@
     "tauri": "tauri"
   },
   "dependencies": {
+    "@angular/cdk": "22.2.5",
     "@angular/common": "22.2.5",
     "@angular/compiler": "22.2.5",
     "@angular/core": "22.2.5",

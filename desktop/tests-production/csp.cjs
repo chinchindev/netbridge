@@ -37,6 +37,15 @@ const server=http.createServer((req,res)=>{
   report.icon=size;
   expect(size.width).toBe(20);expect(size.height).toBe(20);
   report.checks.push('icon size with production CSP');
+  await page.getByRole('button',{name:'Quy tắc',exact:true}).click();
+  const rows=page.locator('.rule-row');
+  const handle=await rows.last().locator('.rule-grip').boundingBox(),target=await rows.first().boundingBox();
+  const x=handle.x+handle.width/2,y=handle.y+handle.height/2;
+  await page.mouse.move(x,y);await page.mouse.down();
+  await page.mouse.move(x,y-9,{steps:2});await page.mouse.move(x,target.y+8,{steps:16});await page.mouse.up();
+  await expect(rows.first().locator('.rule-pattern')).toHaveText('198.51.100.20');
+  await page.getByRole('button',{name:'Hủy thay đổi',exact:true}).click();
+  report.checks.push('drag rule across rows with production CSP');
   await page.getByRole('button',{name:'Đo mạng',exact:true}).click();
   await page.getByRole('button',{name:'Đo tốc độ',exact:true}).click();
   await expect(page.locator('.speed-card')).toHaveCount(2);
